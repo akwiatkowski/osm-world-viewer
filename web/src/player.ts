@@ -76,9 +76,11 @@ export class Player {
     if (len > 0) {
       const sin = Math.sin(this.yaw);
       const cos = Math.cos(this.yaw);
-      // Rotate input by yaw: forward (-z) follows the camera.
-      dx = ((mx * cos - mz * sin) / len) * speed * dt;
-      dz = ((mx * sin + mz * cos) / len) * speed * dt;
+      // Rotate input into world space with R_y(yaw) — the same rotation the
+      // camera uses, so forward (-z input) always matches the view direction:
+      // x' = x*cos + z*sin, z' = -x*sin + z*cos.
+      dx = ((mx * cos + mz * sin) / len) * speed * dt;
+      dz = ((-mx * sin + mz * cos) / len) * speed * dt;
     }
 
     const grounded = this.controller.computedGrounded();

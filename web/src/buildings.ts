@@ -219,11 +219,14 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
       const nz = -dx / len;
       n.set(nx, 0, nz);
 
+      // Vertex order matters: (bottom1, top1, top2, bottom2) winds the two
+      // triangles CCW as seen from outside, matching the outward normal —
+      // the reverse order gets back-face culled and walls turn see-through.
       walls.quad(
         [x1, base, z1, uCursor, 0],
-        [x2, base, z2, uCursor + len, 0],
-        [x2, yTop, z2, uCursor + len, wallH + 0.5],
         [x1, yTop, z1, uCursor, wallH + 0.5],
+        [x2, yTop, z2, uCursor + len, wallH + 0.5],
+        [x2, base, z2, uCursor + len, 0],
         n,
         tint,
       );

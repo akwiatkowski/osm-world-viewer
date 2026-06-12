@@ -9,6 +9,7 @@ import * as THREE from "three";
 import { buildBuildings } from "./buildings";
 import { createComposer } from "./effects";
 import { buildLamps } from "./lamps";
+import { Minimap } from "./minimap";
 import { buildStaticColliders, Player } from "./player";
 import { buildRoads } from "./roads";
 import { DayNight } from "./sky";
@@ -97,6 +98,7 @@ async function init(): Promise<void> {
   // --- Post + HUD ---------------------------------------------------------------
   const composer = createComposer(renderer, scene, camera);
   const hud = new Hud(world.name);
+  const minimap = new Minimap(world.lat, world.lon);
 
   // --- Time of day state ----------------------------------------------------------
   let hours = params.has("hours") ? parseFloat(params.get("hours")!) : 10;
@@ -167,6 +169,7 @@ async function init(): Promise<void> {
 
     hud.setTime(hours);
     hud.tickFps(now);
+    minimap.update(player.position, player.yaw, now);
     composer.render(dt);
   });
 

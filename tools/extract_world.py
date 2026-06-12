@@ -27,6 +27,7 @@ Usage:
 import argparse
 import json
 import math
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -49,6 +50,10 @@ OUTPUT_PATH = PROJECT_ROOT / "web" / "public" / "world.json"
 
 OSM_PBF = Path("/Users/olek/projects/llm/input/osm/poland-latest.osm.pbf")
 DEM_TIF = Path("/Users/olek/projects/llm/input/elevation/srtm/poland-srtm3-90m.tif")
+# Local UMP-pcPL slippy tile cache (ump.waw.pl) — minimap source, offline.
+UMP_TILES = Path.home() / "projects/self/odkrywajacpolske/env/full/public/local/tiles/ump"
+# Minimap zoom levels: z16 ~370 m/tile at 52N (close), z14 for overview.
+MINIMAP_ZOOMS = (14, 15, 16)
 
 CLIP_PBF = CACHE_DIR / "clip.osm.pbf"
 
@@ -235,6 +240,40 @@ def area_kind(tags):
     if tags.get("natural") == "water" or tags.get("landuse") in ("reservoir", "basin"):
         return "water"
     return None
+
+
+def slippy_tile(lat, lon, zoom):
+    """(lat, lon) -> slippy-map tile indices (x, y) at the given zoom."""
+    n = 2 ** zoom
+    x = int((lon + 180.0) / 360.0 * n)
+    y = int((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * n)
+    return x, y
+
+
+def copy_map_tiles(bbox, out_root):
+    """
+    Copy UMP map tiles covering the bbox (+1 tile margin) next to world.json
+    so the in-game minimap works offline. Silently skips when the local UMP
+    cache isn't present — the minimap then falls back to a plain background.
+    """
+    if not UMP_TILES.exists():
+        print("Minimap tiles: UMP cache not found, skipping")
+        return
+    min_lon, min_lat, max_lon, max_lat = bbox
+    copied = 0
+    for z in MINIMAP_ZOOMS:
+        x0, y0 = slippy_tile(max_lat, min_lon, z)  # NW corner
+        x1, y1 = slippy_tile(min_lat, max_lon, z)  # SE corner
+        for x in range(x0 - 1, x1 + 2):
+            for y in range(y0 - 1, y1 + 2):
+                src = UMP_TILES / str(z) / str(x) / f"{y}.png"
+                if not src.exists():
+                    continue
+                dst = out_root / "tiles" / str(z) / str(x) / f"{y}.png"
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+                copied += 1
+    print(f"Minimap tiles: copied {copied} (zooms {MINIMAP_ZOOMS})")
 
 
 # ---------------------------------------------------------------------------
@@ -463,6 +502,8 @@ def main(argv=None):
     with open(out, "w") as f:
         json.dump(world, f, separators=(",", ":"))
     print(f"Saved: {out} ({out.stat().st_size / (1024 * 1024):.1f} MB)")
+
+    copy_map_tiles(bbox, out.parent)
 
 
 if __name__ == "__main__":

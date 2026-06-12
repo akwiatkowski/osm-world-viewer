@@ -94,6 +94,24 @@ export function distSqToSegment(px: number, pz: number, ax: number, az: number, 
 }
 
 /**
+ * Squared distance from a point to a polyline = minimum over its segments.
+ * Used by stream-bed carving to find terrain vertices near a waterway.
+ */
+export function distSqToPolyline(px: number, pz: number, path: Vec2[]): number {
+  if (path.length === 1) {
+    const dx = px - path[0][0];
+    const dz = pz - path[0][1];
+    return dx * dx + dz * dz;
+  }
+  let best = Infinity;
+  for (let i = 0; i < path.length - 1; i++) {
+    const d = distSqToSegment(px, pz, path[i][0], path[i][1], path[i + 1][0], path[i + 1][1]);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+/**
  * Build a ribbon (triangle strip as indexed quads) along a polyline.
  * Used for roads and waterways. Joints use the angle-bisector (miter) so
  * consecutive segments meet without gaps; miter length is clamped to avoid

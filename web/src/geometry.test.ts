@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildRibbon,
+  distSqToPolyline,
   distSqToSegment,
   ensureWinding,
   makeRng,
@@ -97,6 +98,31 @@ describe("distSqToSegment", () => {
   it("clamps to endpoints beyond the span", () => {
     expect(distSqToSegment(2, 0, 0, 0, 1, 0)).toBeCloseTo(1);
     expect(distSqToSegment(-3, 0, 0, 0, 1, 0)).toBeCloseTo(9);
+  });
+});
+
+describe("distSqToPolyline", () => {
+  // L-shaped path along the X axis then up the Z axis.
+  const path: Vec2[] = [
+    [0, 0],
+    [10, 0],
+    [10, 10],
+  ];
+
+  it("takes the minimum over all segments", () => {
+    // Point near the middle of the second segment, 2 m to its left.
+    expect(distSqToPolyline(8, 5, path)).toBeCloseTo(4);
+    // Point near the first segment.
+    expect(distSqToPolyline(5, 1, path)).toBeCloseTo(1);
+  });
+
+  it("clamps beyond the path endpoints", () => {
+    expect(distSqToPolyline(-3, 0, path)).toBeCloseTo(9);
+    expect(distSqToPolyline(10, 14, path)).toBeCloseTo(16);
+  });
+
+  it("handles a single-point path as distance to that point", () => {
+    expect(distSqToPolyline(3, 4, [[0, 0]])).toBeCloseTo(25);
   });
 });
 

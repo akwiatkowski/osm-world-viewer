@@ -4,12 +4,24 @@
  */
 
 import * as THREE from "three";
-import type { Vec2, WorldData } from "./types";
-import { makeRng, pointInPolygon, polygonBounds } from "./geometry";
+import type { Vec2, WaterwayData, WorldData } from "./types";
+import { distSqToPolyline, makeRng, pointInPolygon, polygonBounds } from "./geometry";
 import { groundTexture } from "./textures";
 
 /** How far below the surrounding bank a pond bed sits (meters). */
 const WATER_BED_DEPTH = 1.2;
+
+/**
+ * Stream channel depth scales with mapped width: a 2 m ditch cuts ~0.6 m,
+ * an 8 m river ~1.4 m, capped so nothing gouges a canyon. Typical depths
+ * for Polish lowland drainage ditches and small rivers.
+ */
+function streamBedDepth(width: number): number {
+  return Math.min(1.5, 0.35 + width * 0.13);
+}
+
+/** How far beyond the water's edge the bank slopes back to grade (meters). */
+const STREAM_BANK_FALLOFF = 3.0;
 
 export class Terrain {
   readonly mesh: THREE.Mesh;
@@ -33,6 +45,7 @@ export class Terrain {
     this.heights = Float32Array.from(t.heights);
 
     this.waterLevels = world.water.map((poly) => this.carveWaterBed(poly));
+    for (const ww of world.waterways) this.carveStreamBed(ww);
     this.mesh = this.buildMesh(world);
   }
 
@@ -99,6 +112,38 @@ export class Terrain {
       }
     }
     return level - 0.15; // water surface slightly below the bank
+  }
+
+  /**
+   * Carve a channel along a waterway polyline. Unlike pond carving (which
+   * flattens to one water level), streams flow downhill, so the cut is
+   * *relative*: each vertex is lowered by the full bed depth within the
+   * mapped width and eases back to grade over STREAM_BANK_FALLOFF —
+   * smoothstep keeps the banks rounded instead of terraced.
+   */
+  private carveStreamBed(ww: WaterwayData): void {
+    const half = ww.width / 2;
+    const depth = streamBedDepth(ww.width);
+    const reach = half + STREAM_BANK_FALLOFF;
+    const reachSq = reach * reach;
+
+    const { minX, minZ, maxX, maxZ } = polygonBounds(ww.path);
+    const c0 = Math.max(0, Math.floor(((minX - reach + this.width / 2) / this.width) * (this.cols - 1)));
+    const c1 = Math.min(this.cols - 1, Math.ceil(((maxX + reach + this.width / 2) / this.width) * (this.cols - 1)));
+    const r0 = Math.max(0, Math.floor(((minZ - reach + this.depth / 2) / this.depth) * (this.rows - 1)));
+    const r1 = Math.min(this.rows - 1, Math.ceil(((maxZ + reach + this.depth / 2) / this.depth) * (this.rows - 1)));
+
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        const dSq = distSqToPolyline(this.colX(c), this.rowZ(r), ww.path);
+        if (dSq >= reachSq) continue;
+        const d = Math.sqrt(dSq);
+        // 1 inside the channel, smoothstep down to 0 at the falloff edge.
+        const t = d <= half ? 1 : 1 - (d - half) / STREAM_BANK_FALLOFF;
+        const s = t * t * (3 - 2 * t);
+        this.heights[r * this.cols + c] -= depth * s;
+      }
+    }
   }
 
   private buildMesh(world: WorldData): THREE.Mesh {

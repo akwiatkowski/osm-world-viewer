@@ -34,3 +34,26 @@
 - **Decision**: pin `"postprocessing": "6.37.0"` (pre-regression).
 - **Consequences**: revisit when upstream fixes the clone; don't bump
   carelessly — the error only shows in the JS console, rendering still works.
+
+## ADR-5: normal maps from parallel height canvases, not albedo luminance (2026-06-13)
+- **Context**: building textures needed surface relief (plaster grain, tile
+  rows); deriving height from albedo brightness is the usual cheap trick.
+- **Decision**: each texture function draws a second grayscale height canvas
+  in the same pass (same RNG, same Path2D shapes), converted to a tangent-space
+  normal map via wrapped central differences.
+- **Alternatives**: luminance-as-height — fails on brick, where bright mortar
+  must be *recessed*; real normal-map assets — breaks the zero-download rule.
+- **Consequences**: ~2x canvas drawing code per material, pixel-perfect
+  alignment, physically sensible relief per material.
+
+## ADR-6: stream beds carve relative depth, ponds carve to a level (2026-06-13)
+- **Context**: ponds carve to a single water level (lowest ring vertex);
+  streams flow downhill so one level cannot work.
+- **Decision**: lower terrain by a width-scaled depth along the waterway
+  polyline (full depth inside the mapped width, smoothstep falloff over 3 m);
+  the water ribbon rides a fixed 0.25 m above the carved bed.
+- **Alternatives**: per-segment water levels (stair-stepped surface);
+  no carving with a sunken ribbon (water half-buried in flat ground — v1 look).
+- **Consequences**: walkable channels (collider follows the carve); riverside
+  `natural=water` polygons spanning sloped banks still flood to their lowest
+  vertex — pre-existing pond behavior, noted for later.

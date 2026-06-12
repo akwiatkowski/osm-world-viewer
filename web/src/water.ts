@@ -59,7 +59,11 @@ export function buildWater(world: WorldData, terrain: { heightAt(x: number, z: n
     group.add(new THREE.Mesh(geo, material));
   });
 
-  // Streams: ribbons slightly sunk into the terrain.
+  // Streams: ribbons floating inside the channel that Terrain carved along
+  // the waterway. heightAt at the centerline is the carved bed, so a fixed
+  // offset above it leaves visible banks; flat across the ribbon (left = right)
+  // the way real water sits in a cross-section.
+  const STREAM_SURFACE_ABOVE_BED = 0.25;
   for (const ww of world.waterways) {
     const path = densifyPath(ww.path, 5);
     const { pairs } = buildRibbon(path, ww.width);
@@ -67,9 +71,8 @@ export function buildWater(world: WorldData, terrain: { heightAt(x: number, z: n
     const positions: number[] = [];
     const uvs: number[] = [];
     for (const p of pairs) {
-      const yl = terrain.heightAt(p.lx, p.lz) - 0.25;
-      const yr = terrain.heightAt(p.rx, p.rz) - 0.25;
-      positions.push(p.lx, yl, p.lz, p.rx, yr, p.rz);
+      const y = terrain.heightAt((p.lx + p.rx) / 2, (p.lz + p.rz) / 2) + STREAM_SURFACE_ABOVE_BED;
+      positions.push(p.lx, y, p.lz, p.rx, y, p.rz);
       uvs.push(0, p.dist / 12, 1, p.dist / 12);
     }
     const indices: number[] = [];

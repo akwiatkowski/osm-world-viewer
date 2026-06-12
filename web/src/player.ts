@@ -19,7 +19,7 @@ export class Player {
   readonly position = new THREE.Vector3();
   /** Public so debug URL params can set an initial view direction. */
   yaw = 0;
-  private pitch = 0;
+  pitch = 0;
   private vy = 0;
   private readonly keys = new Set<string>();
   private readonly body: RAPIER.RigidBody;

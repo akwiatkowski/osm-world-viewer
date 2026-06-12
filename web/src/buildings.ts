@@ -13,6 +13,7 @@
  */
 
 import * as THREE from "three";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import type { BuildingData, Vec2, WorldData } from "./types";
 import { ensureWinding, makeRng, orientedBoundingBox, polygonArea, polygonCentroid } from "./geometry";
 import { brickTexture, metalRoofTexture, plankTexture, plasterTexture, roofTileTexture } from "./textures";
@@ -23,7 +24,15 @@ const ROOF_OVERHANG = 0.35;
 // Facade tint palettes (multiply near-white textures). Polish village mix:
 // whites, creams, pale yellows, the occasional pastel blue or green.
 const HOUSE_PALETTE = [0xf2ead8, 0xeadbb8, 0xf5f0e6, 0xd8c8a8, 0xc8d4dc, 0xd9e0c8, 0xe6d2b8, 0xf0e0c0];
-const ROOF_PALETTE = [0xb5503c, 0xa84632, 0x96503e, 0x8a4a40, 0x6e5648, 0x595048];
+// Weighted toward terracotta — the signature of a Polish village roofline;
+// the occasional grey-brown (old eternit/sheet) breaks the monotony.
+const ROOF_PALETTE = [0xb5503c, 0xa84632, 0xb04838, 0x96503e, 0xa84632, 0x8a4a40, 0x6e5648, 0x595048];
+/** Painted-wood soffit/fascia (multiplies the plaster texture). */
+const SOFFIT_TINT = new THREE.Color(0xd8cdb4);
+/** Concrete plinth band around the building base. */
+const PLINTH_TINT = new THREE.Color(0x76726b);
+/** Sooty chimney cap. */
+const CHIMNEY_CAP_TINT = new THREE.Color(0x4a4644);
 
 /** Append-only triangle soup builder shared by walls/roofs/collider. */
 class GeoBuilder {
@@ -58,6 +67,47 @@ class GeoBuilder {
     this.indices.push(ia, ib, ic, ia, ic, id);
   }
 
+  /**
+   * Extruded prism: vertical walls around a ring + optional top cap.
+   * Reuses the proven wall winding (positive-shoelace ring, outward
+   * normal (dz,-dx), vertex order bottom1-top1-top2-bottom2).
+   * Used for chimneys, ridge caps, towers.
+   */
+  prism(ring: Vec2[], y0: number, y1: number, color: THREE.Color, cap = true): void {
+    const r = ensureWinding(ring);
+    const n = new THREE.Vector3();
+    let u = 0;
+    for (let i = 0; i < r.length; i++) {
+      const [x1, z1] = r[i];
+      const [x2, z2] = r[(i + 1) % r.length];
+      const len = Math.hypot(x2 - x1, z2 - z1);
+      if (len < 1e-4) continue;
+      n.set((z2 - z1) / len, 0, -(x2 - x1) / len);
+      this.quad(
+        [x1, y0, z1, u, 0],
+        [x1, y1, z1, u, y1 - y0],
+        [x2, y1, z2, u + len, y1 - y0],
+        [x2, y0, z2, u + len, 0],
+        n,
+        color,
+      );
+      u += len;
+    }
+    if (cap) {
+      const contour = r.map(([x, z]) => new THREE.Vector2(x, z));
+      const tris = THREE.ShapeUtils.triangulateShape(contour, []);
+      const nUp = new THREE.Vector3(0, 1, 0);
+      for (const [i0, i1, i2] of tris) {
+        let a = r[i0];
+        let b = r[i1];
+        let c = r[i2];
+        const cy = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if (cy > 0) [b, c] = [c, b];
+        this.tri([a[0], y1, a[1], a[0], a[1]], [b[0], y1, b[1], b[0], b[1]], [c[0], y1, c[1], c[0], c[1]], nUp, color);
+      }
+    }
+  }
+
   toGeometry(): THREE.BufferGeometry | null {
     if (this.indices.length === 0) return null;
     const geo = new THREE.BufferGeometry();
@@ -78,6 +128,10 @@ interface WindowSlot {
   nx: number;
   nz: number;
   lit: boolean;
+  /** Vertical scale: churches get tall windows, barns squat ones. */
+  sy: number;
+  /** Houses get a protruding windowsill; farm buildings don't. */
+  sill: boolean;
 }
 
 interface DoorSlot {
@@ -119,8 +173,13 @@ function pickRoof(b: BuildingData, fill: number, area: number): RoofKind {
   if (b.kind === "garage") return "flat";
   if (b.kind === "industrial") return area > 300 ? "flat" : "gabled";
   if (b.kind === "block") return "flat";
-  if (fill > 0.8) return "gabled"; // caller sprinkles hips deterministically
-  return area < 220 ? "pyramidal" : "flat";
+  // Gables need a near-perfect rectangle or the OBB roof corners float
+  // past the walls. Irregular footprints become hips: no vertical gable
+  // wall to float, and the overhang hides modest OBB mismatch — village
+  // houses are never flat-roofed, so keep the hip range generous.
+  if (fill > 0.88) return "gabled"; // caller sprinkles hips deterministically
+  if (fill > 0.55) return "hipped";
+  return area < 300 ? "pyramidal" : "flat";
 }
 
 function wallHeightFor(b: BuildingData, rng: () => number): number {
@@ -204,8 +263,24 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
     const ridgeBase = Math.min(obb.shortLen * (b.kind === "church" ? 0.7 : 0.38), 4.5);
     const ridgeH = roof === "flat" ? 0 : Math.max(1.0, ridgeBase);
 
+    // Door edge chosen BEFORE windows so the ground-floor row avoids it.
+    let longest = 0;
+    let doorEdge = -1;
+    for (let i = 0; i < fp.length; i++) {
+      const [x1, z1] = fp[i];
+      const [x2, z2] = fp[(i + 1) % fp.length];
+      const len = Math.hypot(x2 - x1, z2 - z1);
+      if (len > longest) {
+        longest = len;
+        doorEdge = i;
+      }
+    }
+    const doorT = 0.3; // fraction along the door edge
+
     // --- Walls ------------------------------------------------------------
     const n = new THREE.Vector3();
+    const winSy = b.kind === "church" ? 1.5 : b.kind === "barn" || b.kind === "industrial" ? 0.75 : 1;
+    const winSill = !(b.kind === "barn" || b.kind === "industrial" || b.kind === "garage");
     let uCursor = 0;
     for (let i = 0; i < fp.length; i++) {
       const [x1, z1] = fp[i];
@@ -218,6 +293,17 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
       const nx = dz / len;
       const nz = -dx / len;
       n.set(nx, 0, nz);
+
+      // Plinth: dark concrete band just proud of the wall — visually
+      // grounds the building instead of letting plaster meet grass.
+      walls.quad(
+        [x1 + nx * 0.05, base, z1 + nz * 0.05, uCursor, 0],
+        [x1 + nx * 0.05, base + 0.85, z1 + nz * 0.05, uCursor, 0.85],
+        [x2 + nx * 0.05, base + 0.85, z2 + nz * 0.05, uCursor + len, 0.85],
+        [x2 + nx * 0.05, base, z2 + nz * 0.05, uCursor + len, 0],
+        n,
+        PLINTH_TINT,
+      );
 
       // Vertex order matters: (bottom1, top1, top2, bottom2) winds the two
       // triangles CCW as seen from outside, matching the outward normal —
@@ -238,16 +324,20 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
         for (let f = 0; f < floors; f++) {
           // Barns get one small high window; houses get sill at 1.0 m.
           const sillY = b.kind === "barn" || b.kind === "industrial" ? base + 0.5 + wallH - 1.8 : base + 0.5 + f * METERS_PER_LEVEL + 1.0;
-          if (sillY + 1.3 > yTop - 0.1) continue; // row would poke past the wall top
+          if (sillY + 1.3 * winSy > yTop - 0.1) continue; // row would poke past the wall top
           for (let s = 0; s < slots; s++) {
             const t = (s + 1) / (slots + 1);
+            // Ground-floor windows step aside for the door.
+            if (f === 0 && i === doorEdge && Math.abs(t - doorT) * len < 1.5) continue;
             windows.push({
               x: x1 + dx * t + nx * 0.02,
-              y: sillY + 0.65, // instance center: sill + half window height
+              y: sillY + 0.65 * winSy, // instance center: sill + half window height
               z: z1 + dz * t + nz * 0.02,
               nx,
               nz,
               lit: rng() < 0.55,
+              sy: winSy,
+              sill: winSill,
             });
           }
         }
@@ -256,34 +346,21 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
     }
 
     // --- Door on the longest edge ------------------------------------------
-    let longest = 0;
-    let dei = 0;
-    for (let i = 0; i < fp.length; i++) {
-      const [x1, z1] = fp[i];
-      const [x2, z2] = fp[(i + 1) % fp.length];
-      const len = Math.hypot(x2 - x1, z2 - z1);
-      if (len > longest) {
-        longest = len;
-        dei = i;
-      }
-    }
-    if (longest > 2.5) {
-      const [x1, z1] = fp[dei];
-      const [x2, z2] = fp[(dei + 1) % fp.length];
+    if (longest > 2.5 && doorEdge >= 0) {
+      const [x1, z1] = fp[doorEdge];
+      const [x2, z2] = fp[(doorEdge + 1) % fp.length];
       const dx = x2 - x1;
       const dz = z2 - z1;
       const len = Math.hypot(dx, dz);
       const nx = dz / len;
       const nz = -dx / len;
-      // Door 30% along the edge so it doesn't fight the center window.
-      const t = 0.3;
       const doorH = b.kind === "barn" ? 3.0 : b.kind === "garage" ? 2.2 : 2.1;
-      const px = x1 + dx * t;
-      const pz = z1 + dz * t;
+      const px = x1 + dx * doorT;
+      const pz = z1 + dz * doorT;
       const ground = heightAt(px, pz);
       doors.push({
         x: px + nx * 0.04,
-        y: ground + doorH / 2,
+        y: ground + 0.12 + doorH / 2, // sits on the step
         z: pz + nz * 0.04,
         nx,
         nz,
@@ -306,6 +383,8 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
     const hs = obb.shortLen / 2 + ROOF_OVERHANG;
     const eaveY = yTop - 0.02;
     const ridgeY = yTop + ridgeH;
+    let roofPeakY = yTop; // set by pitched branches; drives the chimney
+    let chimneySpan = 0; // how far along L a chimney may sit
 
     const p = (lAmt: number, sAmt: number): Vec2 => [ocx + L[0] * lAmt + S[0] * sAmt, ocz + L[1] * lAmt + S[1] * sAmt];
 
@@ -362,6 +441,55 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
         const nH2 = new THREE.Vector3(-L[0] * ridgeH, hipLen, -L[1] * ridgeH).normalize();
         tileRoofs.tri([B2[0], eaveY, B2[1], 0, 0], [A[0], eaveY, A[1], 2 * hs, 0], [Ra[0], ridgeY, Ra[1], hs, Math.hypot(hipLen, ridgeH)], nH2, roofTint);
       }
+
+      // --- Roof slab: soffits, fascia, verge boards ------------------------
+      // Single-sided slopes read as paper from below the 0.35 m overhang.
+      // A vertical thickness ts turns them into slabs: underside (soffit)
+      // quads with reversed winding, plus board strips closing the edges.
+      // All in the wall builder (plaster texture + cream tint = painted wood).
+      const ts = 0.09;
+      const yEu = eaveY - ts;
+      const yRu = ridgeY - ts;
+      // Soffits = reversed slope quads, lowered, negated normals.
+      walls.quad([Ra[0], yRu, Ra[1], -hl2, 0], [Rb[0], yRu, Rb[1], hl2, 0], [B[0], yEu, B[1], hl, slopeLen], [A[0], yEu, A[1], -hl, slopeLen], nS.clone().negate(), SOFFIT_TINT);
+      walls.quad([Rb[0], yRu, Rb[1], hl2, 0], [Ra[0], yRu, Ra[1], -hl2, 0], [B2[0], yEu, B2[1], -hl, slopeLen], [A2[0], yEu, A2[1], hl, slopeLen], nS2.clone().negate(), SOFFIT_TINT);
+      // Long-side eave fascia (edge order from the positive eave ring).
+      const nFs = new THREE.Vector3(S[0], 0, S[1]);
+      walls.quad([B[0], yEu, B[1], 0, 0], [B[0], eaveY, B[1], 0, ts], [A[0], eaveY, A[1], 2 * hl, ts], [A[0], yEu, A[1], 2 * hl, 0], nFs, SOFFIT_TINT);
+      const nFs2 = new THREE.Vector3(-S[0], 0, -S[1]);
+      walls.quad([B2[0], yEu, B2[1], 0, 0], [B2[0], eaveY, B2[1], 0, ts], [A2[0], eaveY, A2[1], 2 * hl, ts], [A2[0], yEu, A2[1], 2 * hl, 0], nFs2, SOFFIT_TINT);
+
+      const nFl = new THREE.Vector3(L[0], 0, L[1]);
+      const nFl2 = new THREE.Vector3(-L[0], 0, -L[1]);
+      if (roof === "gabled") {
+        // Verge boards along the sloped gable edges (+L end: A2->Rb->B).
+        walls.quad([A2[0], yEu, A2[1], 0, 0], [A2[0], eaveY, A2[1], 0, ts], [Rb[0], ridgeY, Rb[1], hs, ts], [Rb[0], yRu, Rb[1], hs, 0], nFl, SOFFIT_TINT);
+        walls.quad([Rb[0], yRu, Rb[1], 0, 0], [Rb[0], ridgeY, Rb[1], 0, ts], [B[0], eaveY, B[1], hs, ts], [B[0], yEu, B[1], hs, 0], nFl, SOFFIT_TINT);
+        walls.quad([A[0], yEu, A[1], 0, 0], [A[0], eaveY, A[1], 0, ts], [Ra[0], ridgeY, Ra[1], hs, ts], [Ra[0], yRu, Ra[1], hs, 0], nFl2, SOFFIT_TINT);
+        walls.quad([Ra[0], yRu, Ra[1], 0, 0], [Ra[0], ridgeY, Ra[1], 0, ts], [B2[0], eaveY, B2[1], hs, ts], [B2[0], yEu, B2[1], hs, 0], nFl2, SOFFIT_TINT);
+      } else {
+        // Hip: eave fascia + soffit triangles on the short ends too.
+        walls.quad([A2[0], yEu, A2[1], 0, 0], [A2[0], eaveY, A2[1], 0, ts], [B[0], eaveY, B[1], 2 * hs, ts], [B[0], yEu, B[1], 2 * hs, 0], nFl, SOFFIT_TINT);
+        walls.quad([A[0], yEu, A[1], 0, 0], [A[0], eaveY, A[1], 0, ts], [B2[0], eaveY, B2[1], 2 * hs, ts], [B2[0], yEu, B2[1], 2 * hs, 0], nFl2, SOFFIT_TINT);
+        walls.tri([B[0], yEu, B[1], 0, 0], [Rb[0], yRu, Rb[1], hs, 1], [A2[0], yEu, A2[1], 2 * hs, 0], nFl.clone().negate(), SOFFIT_TINT);
+        walls.tri([B2[0], yEu, B2[1], 0, 0], [Ra[0], yRu, Ra[1], hs, 1], [A[0], yEu, A[1], 2 * hs, 0], nFl2.clone().negate(), SOFFIT_TINT);
+      }
+
+      // Ridge cap: a darker tile strip along the ridge line.
+      const rcw = 0.14;
+      tileRoofs.prism(
+        [
+          [Ra[0] - S[0] * rcw, Ra[1] - S[1] * rcw],
+          [Rb[0] - S[0] * rcw, Rb[1] - S[1] * rcw],
+          [Rb[0] + S[0] * rcw, Rb[1] + S[1] * rcw],
+          [Ra[0] + S[0] * rcw, Ra[1] + S[1] * rcw],
+        ],
+        ridgeY - 0.06,
+        ridgeY + 0.07,
+        roofTint.clone().multiplyScalar(0.72),
+      );
+      roofPeakY = ridgeY;
+      chimneySpan = hl2 * 0.7;
     } else if (roof === "pyramidal") {
       const apexY = yTop + Math.max(1.0, Math.min(obb.shortLen * 0.3, 3.0));
       const up = new THREE.Vector3();
@@ -376,6 +504,7 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
         // Winding (p2, p1, apex) faces up-and-out for positive-shoelace rings.
         tileRoofs.tri([x2, eaveY, z2, 0, 0], [x1, eaveY, z1, elen, 0], [cx, apexY, cz, elen / 2, Math.hypot(elen / 2, apexY - yTop)], up, roofTint);
       }
+      roofPeakY = apexY;
     } else {
       // Flat: triangulated cap. Industrial/garage read as metal, rest as felt.
       const contour = fp.map(([x, z]) => new THREE.Vector2(x, z));
@@ -391,6 +520,52 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
         const cy = (bb[0] - a[0]) * (c[1] - a[1]) - (bb[1] - a[1]) * (c[0] - a[0]);
         if (cy > 0) [bb, c] = [c, bb];
         builder.tri([a[0], yTop, a[1], a[0], a[1]], [bb[0], yTop, bb[1], bb[0], bb[1]], [c[0], yTop, c[1], c[0], c[1]], nUp, grey);
+      }
+    }
+
+    // --- Chimney: the strongest "real house" silhouette cue -----------------
+    if (roofPeakY > yTop && (b.kind === "house" || b.kind === "block" || b.kind === "commercial" || b.kind === "church") && rng() < 0.75) {
+      const along = (rng() - 0.5) * chimneySpan;
+      const ccx = ocx + L[0] * along;
+      const ccz = ocz + L[1] * along;
+      const chw = 0.28;
+      const ring: Vec2[] = [
+        [ccx - L[0] * chw - S[0] * chw, ccz - L[1] * chw - S[1] * chw],
+        [ccx + L[0] * chw - S[0] * chw, ccz + L[1] * chw - S[1] * chw],
+        [ccx + L[0] * chw + S[0] * chw, ccz + L[1] * chw + S[1] * chw],
+        [ccx - L[0] * chw + S[0] * chw, ccz - L[1] * chw + S[1] * chw],
+      ];
+      const chTop = roofPeakY + 0.55;
+      brickWalls.prism(ring, yTop - 1.2, chTop, white, false);
+      const capRing: Vec2[] = ring.map(([x, z]) => [ccx + (x - ccx) * 1.3, ccz + (z - ccz) * 1.3]);
+      brickWalls.prism(capRing, chTop, chTop + 0.09, CHIMNEY_CAP_TINT);
+    }
+
+    // --- Church tower with a spire — reads as "church" from any distance ----
+    if (b.kind === "church" && obb.longLen > 6) {
+      const side = Math.min(4.5, Math.max(2.2, obb.shortLen * 0.7));
+      const off = obb.longLen / 2 - side / 2;
+      const tcx = ocx - L[0] * off;
+      const tcz = ocz - L[1] * off;
+      const hw2 = side / 2;
+      const ring: Vec2[] = [
+        [tcx - L[0] * hw2 - S[0] * hw2, tcz - L[1] * hw2 - S[1] * hw2],
+        [tcx + L[0] * hw2 - S[0] * hw2, tcz + L[1] * hw2 - S[1] * hw2],
+        [tcx + L[0] * hw2 + S[0] * hw2, tcz + L[1] * hw2 + S[1] * hw2],
+        [tcx - L[0] * hw2 + S[0] * hw2, tcz - L[1] * hw2 + S[1] * hw2],
+      ];
+      const towerTop = yTop + ridgeH + 2.8;
+      walls.prism(ring, base, towerTop, tint, false);
+      // Spire: pyramid over the tower ring, same winding rule as roofs.
+      const apexY = towerTop + side * 1.0;
+      const ringW = ensureWinding(ring);
+      const up = new THREE.Vector3();
+      for (let i = 0; i < ringW.length; i++) {
+        const [x1, z1] = ringW[i];
+        const [x2, z2] = ringW[(i + 1) % ringW.length];
+        const elen = Math.hypot(x2 - x1, z2 - z1);
+        up.set(((z2 - z1) / elen) * (apexY - towerTop), 1, (-(x2 - x1) / elen) * (apexY - towerTop)).normalize();
+        tileRoofs.tri([x2, towerTop, z2, 0, 0], [x1, towerTop, z1, elen, 0], [tcx, apexY, tcz, elen / 2, side], up, roofTint);
       }
     }
   }
@@ -429,7 +604,21 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
   const v = new THREE.Vector3();
   const s = new THREE.Vector3(1, 1, 1);
 
-  const frameGeo = new THREE.BoxGeometry(1.15, 1.42, 0.1);
+  // Frame is real bars + a cross mullion, not a solid slab — with the glass
+  // recessed behind it the window reads as divided panes with actual depth.
+  const bar = (w: number, h: number, d: number, x: number, y: number): THREE.BufferGeometry => {
+    const g = new THREE.BoxGeometry(w, h, d);
+    g.translate(x, y, 0);
+    return g;
+  };
+  const frameGeo = mergeGeometries([
+    bar(1.15, 0.08, 0.1, 0, 0.67),
+    bar(1.15, 0.08, 0.1, 0, -0.67),
+    bar(0.08, 1.42, 0.1, -0.535, 0),
+    bar(0.08, 1.42, 0.1, 0.535, 0),
+    bar(0.05, 1.3, 0.07, 0, 0), // vertical mullion
+    bar(1.03, 0.05, 0.07, 0, 0.18), // transom, slightly above center
+  ]);
   const frameMat = new THREE.MeshStandardMaterial({ color: 0xf4f2ec, roughness: 0.6 });
   const frames = new THREE.InstancedMesh(frameGeo, frameMat, windows.length);
   frames.castShadow = true;
@@ -454,18 +643,41 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
 
   windows.forEach((w, i) => {
     q.setFromAxisAngle(yAxis, Math.atan2(w.nx, w.nz));
-    m.compose(v.set(w.x, w.y, w.z), q, s);
+    m.compose(v.set(w.x + w.nx * 0.06, w.y, w.z + w.nz * 0.06), q, s.set(1, w.sy, 1));
     frames.setMatrixAt(i, m);
   });
   const placeGlass = (mesh: THREE.InstancedMesh, slots: WindowSlot[]) => {
     slots.forEach((w, i) => {
       q.setFromAxisAngle(yAxis, Math.atan2(w.nx, w.nz));
-      m.compose(v.set(w.x + w.nx * 0.06, w.y, w.z + w.nz * 0.06), q, s);
+      // Glass sits BEHIND the frame bars — recess sells the depth.
+      m.compose(v.set(w.x + w.nx * 0.02, w.y, w.z + w.nz * 0.02), q, s.set(1, w.sy, 1));
       mesh.setMatrixAt(i, m);
     });
   };
   placeGlass(litGlassMesh, litSlots);
   placeGlass(unlitGlassMesh, unlitSlots);
+
+  // Windowsills: small protruding ledges under house windows.
+  const sillSlots = windows.filter((w) => w.sill);
+  const sillGeo = new THREE.BoxGeometry(1.3, 0.07, 0.2);
+  const sillMat = new THREE.MeshStandardMaterial({ color: 0xe8e2d4, roughness: 0.7 });
+  const sills = new THREE.InstancedMesh(sillGeo, sillMat, sillSlots.length);
+  sills.castShadow = true;
+  sillSlots.forEach((w, i) => {
+    q.setFromAxisAngle(yAxis, Math.atan2(w.nx, w.nz));
+    m.compose(v.set(w.x + w.nx * 0.1, w.y - 0.71 * w.sy - 0.03, w.z + w.nz * 0.1), q, s.set(1, 1, 1));
+    sills.setMatrixAt(i, m);
+  });
+
+  // Concrete door steps.
+  const stepGeo = new THREE.BoxGeometry(1.5, 0.16, 0.5);
+  const stepMat = new THREE.MeshStandardMaterial({ color: 0x9a958c, roughness: 0.9 });
+  const steps = new THREE.InstancedMesh(stepGeo, stepMat, doors.length);
+  doors.forEach((d, i) => {
+    q.setFromAxisAngle(yAxis, Math.atan2(d.nx, d.nz));
+    m.compose(v.set(d.x + d.nx * 0.22, d.y - (2.1 * d.scaleY) / 2 - 0.04, d.z + d.nz * 0.22), q, s.set(d.scaleX, 1, 1));
+    steps.setMatrixAt(i, m);
+  });
 
   const doorGeo = new THREE.BoxGeometry(1.05, 2.1, 0.12);
   const doorMat = new THREE.MeshStandardMaterial({ roughness: 0.7 });
@@ -480,8 +692,9 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
 
   if (windows.length > 0) {
     group.add(frames, litGlassMesh, unlitGlassMesh);
+    if (sillSlots.length > 0) group.add(sills);
   }
-  if (doors.length > 0) group.add(doorMesh);
+  if (doors.length > 0) group.add(doorMesh, steps);
 
   return {
     group,

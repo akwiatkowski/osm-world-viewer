@@ -92,6 +92,7 @@ async function init(): Promise<void> {
   }
   const player = new Player(physics, spawn, camera, renderer.domElement);
   if (params.has("yaw")) player.yaw = parseFloat(params.get("yaw")!);
+  if (params.has("pitch")) player.pitch = parseFloat(params.get("pitch")!);
 
   // --- Post + HUD ---------------------------------------------------------------
   const composer = createComposer(renderer, scene, camera);

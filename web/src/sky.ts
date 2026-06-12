@@ -8,8 +8,35 @@ import * as THREE from "three";
 import { Sky } from "three/addons/objects/Sky.js";
 import { makeRng } from "./geometry";
 
-/** Max solar elevation in radians — Poland in summer peaks around 58 deg. */
-const MAX_SUN_ELEVATION = (58 * Math.PI) / 180;
+/**
+ * Sunlight color by elevation: deep red at the horizon (long atmospheric
+ * path strips the blues), gold through the golden hour, near-white high up.
+ * Keyframes in degrees, lerped between.
+ */
+const SUN_RAMP: [number, THREE.Color][] = [
+  [-2, new THREE.Color(0.9, 0.18, 0.05)],
+  [2, new THREE.Color(1.0, 0.3, 0.1)],
+  [8, new THREE.Color(1.0, 0.52, 0.26)],
+  [16, new THREE.Color(1.0, 0.74, 0.5)],
+  [30, new THREE.Color(1.0, 0.9, 0.78)],
+  [60, new THREE.Color(1.0, 0.97, 0.92)],
+];
+
+function sunColorAt(elevDeg: number, out: THREE.Color): void {
+  if (elevDeg <= SUN_RAMP[0][0]) {
+    out.copy(SUN_RAMP[0][1]);
+    return;
+  }
+  for (let i = 1; i < SUN_RAMP.length; i++) {
+    if (elevDeg <= SUN_RAMP[i][0]) {
+      const [e0, c0] = SUN_RAMP[i - 1];
+      const [e1, c1] = SUN_RAMP[i];
+      out.lerpColors(c0, c1, (elevDeg - e0) / (e1 - e0));
+      return;
+    }
+  }
+  out.copy(SUN_RAMP[SUN_RAMP.length - 1][1]);
+}
 
 export class DayNight {
   readonly sun: THREE.DirectionalLight;
@@ -19,6 +46,8 @@ export class DayNight {
   dayFactor = 1;
   /** 0 by day, 1 at full night — inverse of dayFactor with a dusk ramp. */
   nightFactor = 0;
+  /** Day of year (1-365) — drives solar declination, i.e. the season. */
+  dayOfYear = 172; // June 21, summer solstice
 
   private readonly sky: Sky;
   private readonly skyScene: THREE.Scene;
@@ -33,6 +62,8 @@ export class DayNight {
   constructor(
     private readonly scene: THREE.Scene,
     private readonly renderer: THREE.WebGLRenderer,
+    /** Site latitude in degrees — solar geometry depends on it. */
+    private readonly latitude: number,
   ) {
     this.sky = new Sky();
     this.sky.scale.setScalar(10000);
@@ -109,19 +140,31 @@ export class DayNight {
    * @param overcast   0 = clear, 1 = heavy clouds (rain/snow weather)
    */
   update(hours: number, playerPos: THREE.Vector3, overcast: number): void {
-    // Sun path: rises 6:00 east, sets 18:00 west (stylized but readable).
-    const dayT = (hours - 6) / 12; // 0..1 across daylight
-    const elevation = Math.sin(dayT * Math.PI) * MAX_SUN_ELEVATION;
-    const azimuth = Math.PI * 0.5 + dayT * Math.PI; // east -> south -> west
+    // --- Real solar position from time of day + day of year ---------------
+    // Declination: Earth's axial tilt projected onto the season (Cooper's
+    // approximation, ±0.5 deg — plenty for lighting). Solstices at the
+    // extremes: +23.44 deg in June, -23.44 deg in December.
+    const decl = THREE.MathUtils.degToRad(-23.44) * Math.cos((2 * Math.PI * (this.dayOfYear + 10)) / 365);
+    // Hour angle: 15 deg per hour from solar noon (equation of time and
+    // timezone offset ignored — in-game clock IS local solar time).
+    const H = THREE.MathUtils.degToRad((hours - 12) * 15);
+    const phi = THREE.MathUtils.degToRad(this.latitude);
 
-    const sunDir = new THREE.Vector3(
-      Math.cos(elevation) * Math.cos(azimuth),
-      Math.sin(elevation),
-      -Math.cos(elevation) * Math.sin(azimuth),
-    );
+    // Standard horizontal-coordinate formulas (e.g. NOAA solar calculator).
+    const sinEl = Math.sin(phi) * Math.sin(decl) + Math.cos(phi) * Math.cos(decl) * Math.cos(H);
+    const elevation = Math.asin(THREE.MathUtils.clamp(sinEl, -1, 1));
+    // Azimuth from SOUTH, westward-positive; +PI converts to from-north CW.
+    const azS = Math.atan2(Math.sin(H), Math.cos(H) * Math.sin(phi) - Math.tan(decl) * Math.cos(phi));
+    const azimuth = azS + Math.PI; // 0 = north, PI/2 = east... clockwise
+
+    // ENU -> world: +X = east, -Z = north.
+    const cosEl = Math.cos(elevation);
+    const east = Math.sin(azimuth) * cosEl;
+    const north = Math.cos(azimuth) * cosEl;
+    const sunDir = new THREE.Vector3(east, Math.sin(elevation), -north);
 
     // Smooth ramps: daylight fades through dusk (elevation -5deg..+5deg).
-    const elevDeg = (elevation * 180) / Math.PI;
+    const elevDeg = THREE.MathUtils.radToDeg(elevation);
     this.dayFactor = THREE.MathUtils.smoothstep(elevDeg, -4, 8);
     this.nightFactor = 1 - THREE.MathUtils.smoothstep(elevDeg, -8, 2);
 
@@ -130,10 +173,12 @@ export class DayNight {
     this.sky.material.uniforms.rayleigh.value = 1.8 - overcast * 1.2;
     this.sky.position.copy(playerPos);
 
-    // Sun light: warm at low angles, dimmed by clouds.
-    const warmth = THREE.MathUtils.clamp(1 - Math.abs(elevDeg) / 40, 0, 1);
-    this.sun.color.setHSL(0.085, 0.5 * warmth + 0.1, 0.55 + 0.25 * (1 - warmth));
-    this.sun.intensity = 3.2 * this.dayFactor * (1 - overcast * 0.75);
+    // Sun light: elevation-driven color ramp (red horizon -> white noon).
+    // Low sun is dimmer (long air path) but still strong enough to throw
+    // the long shadows that make golden hour read.
+    sunColorAt(elevDeg, this.sun.color);
+    const airDim = 0.3 + 0.7 * THREE.MathUtils.smoothstep(elevDeg, 0, 30);
+    this.sun.intensity = 3.4 * airDim * this.dayFactor * (1 - overcast * 0.75);
     this.sun.position.copy(playerPos).addScaledVector(sunDir, 250);
     this.sun.target.position.copy(playerPos);
     this.sun.castShadow = this.dayFactor > 0.05 && overcast < 0.7;

@@ -22,7 +22,7 @@ export class Hud {
       </div>
       <div class="panel bottom-left help">
         <b>WASD</b> move · <b>Shift</b> run · <b>Space</b> jump · <b>mouse</b> look (click to lock)<br>
-        <b>C</b> weather · <b>P</b> pause time · <b>[ ]</b> time speed · <b>1–4</b> morning/noon/dusk/night · <b>M</b> minimap zoom (UMP-pcPL)
+        <b>C</b> weather · <b>N</b> season (sun) · <b>P</b> pause time · <b>[ ]</b> time speed · <b>1–4</b> morning/noon/dusk/night · <b>M</b> minimap zoom (UMP-pcPL)
       </div>
       <div class="crosshair"></div>
     `;
@@ -57,8 +57,8 @@ export class Hud {
     this.clock.textContent = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
   }
 
-  setStatus(weather: string, timeSpeed: number, paused: boolean): void {
-    this.status.textContent = `${weather} · time ${paused ? "paused" : `×${timeSpeed}`}`;
+  setStatus(weather: string, timeSpeed: number, paused: boolean, season: string): void {
+    this.status.textContent = `${weather} · ${season} · time ${paused ? "paused" : `×${timeSpeed}`}`;
   }
 
   /** Call once per rendered frame; updates the FPS readout every second. */

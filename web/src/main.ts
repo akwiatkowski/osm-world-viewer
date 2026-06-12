@@ -58,7 +58,7 @@ async function init(): Promise<void> {
   const water = buildWater(world, terrain);
   scene.add(water.group);
 
-  const dayNight = new DayNight(scene, renderer);
+  const dayNight = new DayNight(scene, renderer, world.lat);
   // High enough to cross bloom's 1.0 luminance threshold at night exposure.
   dayNight.addNightEmissive(buildings.litGlass, 3.5);
 
@@ -107,22 +107,40 @@ async function init(): Promise<void> {
   const weatherParam = params.get("weather");
   if (weatherParam === "rain" || weatherParam === "snow") weather.set(weatherParam, true);
 
+  // Seasons drive only the sun for now (nature stays summer-green).
+  // Representative days: equinox-ish spring/autumn, solstice summer/winter.
+  const SEASONS = [
+    { name: "summer", doy: 172 },
+    { name: "autumn", doy: 288 },
+    { name: "winter", doy: 355 },
+    { name: "spring", doy: 105 },
+  ];
+  let seasonIdx = Math.max(0, SEASONS.findIndex((s) => s.name === params.get("season")));
+  dayNight.dayOfYear = SEASONS[seasonIdx].doy;
+  const status = () => hud.setStatus(weather.kind, timeSpeed, timePaused, SEASONS[seasonIdx].name);
+
   window.addEventListener("keydown", (e) => {
     switch (e.code) {
       case "KeyC":
-        hud.setStatus(weather.cycle(), timeSpeed, timePaused);
+        weather.cycle();
+        status();
+        break;
+      case "KeyN":
+        seasonIdx = (seasonIdx + 1) % SEASONS.length;
+        dayNight.dayOfYear = SEASONS[seasonIdx].doy;
+        status();
         break;
       case "KeyP":
         timePaused = !timePaused;
-        hud.setStatus(weather.kind, timeSpeed, timePaused);
+        status();
         break;
       case "BracketLeft":
         timeSpeed = Math.max(1, timeSpeed / 2);
-        hud.setStatus(weather.kind, timeSpeed, timePaused);
+        status();
         break;
       case "BracketRight":
         timeSpeed = Math.min(1920, timeSpeed * 2);
-        hud.setStatus(weather.kind, timeSpeed, timePaused);
+        status();
         break;
       case "Digit1": hours = 7; break;
       case "Digit2": hours = 12; break;
@@ -173,7 +191,7 @@ async function init(): Promise<void> {
     composer.render(dt);
   });
 
-  hud.setStatus("clear", timeSpeed, false);
+  status();
 }
 
 init().catch((err) => {

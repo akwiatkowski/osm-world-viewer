@@ -35,6 +35,7 @@ cd tools && .venv/bin/python extract_world.py --lat 52.48 --lon 17.21 --size 600
 | C | cycle weather (clear → rain → snow) |
 | P, `[` `]` | pause time, halve/double time speed |
 | 1–4 | jump to morning / noon / dusk / night |
+| N | cycle season (sun path only: summer → autumn → winter → spring) |
 | M | minimap zoom (close → mid → far → hidden) |
 
 Debug URL params: `?x=…&z=…&yaw=…&hours=…&weather=rain`.

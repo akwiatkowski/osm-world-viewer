@@ -35,6 +35,7 @@ cd tools && .venv/bin/python extract_world.py --lat 52.48 --lon 17.21 --size 600
 | C | cycle weather (clear → rain → snow) |
 | P, `[` `]` | pause time, halve/double time speed |
 | 1–4 | jump to morning / noon / dusk / night |
+| M | minimap zoom (close → mid → far → hidden) |
 
 Debug URL params: `?x=…&z=…&yaw=…&hours=…&weather=rain`.
 
@@ -59,7 +60,13 @@ web/ (Vite + TS + Three.js + Rapier)
   weather.ts     rain/snow particles, overcast factor
   player.ts      Rapier kinematic character controller (capsule)
   effects.ts     N8AO + SMAA + bloom + vignette + ACES (pmndrs postprocessing)
+  minimap.ts     north-up UMP tile minimap with position + view cone
 ```
+
+The minimap uses UMP-pcPL tiles (ump.waw.pl) from the local cache at
+`~/projects/self/odkrywajacpolske/.../tiles/ump`; the extractor copies the
+tiles covering the world (zooms 14–16) into `web/public/tiles/`. Without
+the cache the minimap silently falls back to a plain background.
 
 Data is fully local — `~/projects/llm/input/osm/poland-latest.osm.pbf` and
 the SRTM GeoTIFF. No network calls at runtime.

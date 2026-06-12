@@ -1,0 +1,245 @@
+/**
+ * Pure geometry helpers — no Three.js scene objects, so they are unit-testable.
+ */
+
+import type { Vec2 } from "./types";
+
+/**
+ * Mulberry32 — tiny seeded PRNG. We want deterministic worlds: the same
+ * world.json must always produce the same building colors, tree placement
+ * and grass scatter, so reloads don't reshuffle the scenery.
+ */
+export function makeRng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Even-odd rule point-in-polygon. Polygon is an open ring (no closing dup). */
+export function pointInPolygon(x: number, z: number, poly: Vec2[]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, zi] = poly[i];
+    const [xj, zj] = poly[j];
+    if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+/**
+ * Signed area via the standard shoelace formula: 2A = sum(x_i*z_next - x_next*z_i).
+ * The unit square (0,0)->(1,0)->(1,1)->(0,1) yields +1 under this convention.
+ */
+export function signedArea(poly: Vec2[]): number {
+  let area = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const j = (i + 1) % poly.length;
+    area += poly[i][0] * poly[j][1] - poly[j][0] * poly[i][1];
+  }
+  return area / 2;
+}
+
+/**
+ * Normalize ring winding to positive shoelace sign (in x,z order).
+ * Wall generation derives outward normals as (dz, -dx) per edge, which is
+ * only correct for this winding — see the unit test with a known square.
+ */
+export function ensureWinding(poly: Vec2[]): Vec2[] {
+  return signedArea(poly) < 0 ? [...poly].reverse() : poly;
+}
+
+export function polygonCentroid(poly: Vec2[]): Vec2 {
+  let cx = 0;
+  let cz = 0;
+  for (const [x, z] of poly) {
+    cx += x;
+    cz += z;
+  }
+  return [cx / poly.length, cz / poly.length];
+}
+
+export function polygonBounds(poly: Vec2[]): { minX: number; minZ: number; maxX: number; maxZ: number } {
+  let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity;
+  for (const [x, z] of poly) {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+  return { minX, minZ, maxX, maxZ };
+}
+
+/** Approximate polygon area (absolute value of shoelace). */
+export function polygonArea(poly: Vec2[]): number {
+  return Math.abs(signedArea(poly));
+}
+
+/** Squared distance from point to segment ab — used for road-proximity tests. */
+export function distSqToSegment(px: number, pz: number, ax: number, az: number, bx: number, bz: number): number {
+  const abx = bx - ax;
+  const abz = bz - az;
+  const lenSq = abx * abx + abz * abz;
+  let t = lenSq > 0 ? ((px - ax) * abx + (pz - az) * abz) / lenSq : 0;
+  t = Math.max(0, Math.min(1, t));
+  const dx = px - (ax + abx * t);
+  const dz = pz - (az + abz * t);
+  return dx * dx + dz * dz;
+}
+
+/**
+ * Build a ribbon (triangle strip as indexed quads) along a polyline.
+ * Used for roads and waterways. Joints use the angle-bisector (miter) so
+ * consecutive segments meet without gaps; miter length is clamped to avoid
+ * spikes at hairpin turns.
+ *
+ * Returns flat arrays: positions are 2D [x, z] per vertex (left/right pairs
+ * per path point), plus triangle indices and a per-vertex distance-along-path
+ * (for UV mapping: u across [0..1], v = meters traveled).
+ */
+export function buildRibbon(path: Vec2[], width: number): {
+  pairs: { lx: number; lz: number; rx: number; rz: number; dist: number }[];
+} {
+  const half = width / 2;
+  const pairs: { lx: number; lz: number; rx: number; rz: number; dist: number }[] = [];
+  let dist = 0;
+
+  for (let i = 0; i < path.length; i++) {
+    const [x, z] = path[i];
+    // Direction at this point: average of incoming and outgoing segments.
+    let dx = 0;
+    let dz = 0;
+    if (i > 0) {
+      dx += x - path[i - 1][0];
+      dz += z - path[i - 1][1];
+    }
+    if (i < path.length - 1) {
+      dx += path[i + 1][0] - x;
+      dz += path[i + 1][1] - z;
+    }
+    const len = Math.hypot(dx, dz);
+    if (len < 1e-6) continue;
+    dx /= len;
+    dz /= len;
+
+    // Perpendicular (left side): rotate direction 90 deg.
+    let px = -dz;
+    let pz = dx;
+
+    // Miter scale: widen at sharp joints so edges stay parallel to segments.
+    let miter = 1;
+    if (i > 0 && i < path.length - 1) {
+      const inx = x - path[i - 1][0];
+      const inz = z - path[i - 1][1];
+      const inLen = Math.hypot(inx, inz);
+      if (inLen > 1e-6) {
+        // cos of half-angle between segments via dot of avg dir and in-dir
+        const cosHalf = (dx * inx + dz * inz) / inLen;
+        miter = Math.min(2.5, 1 / Math.max(0.4, Math.abs(cosHalf)));
+      }
+    }
+    px *= half * miter;
+    pz *= half * miter;
+
+    if (i > 0 && pairs.length > 0) {
+      dist += Math.hypot(x - path[i - 1][0], z - path[i - 1][1]);
+    }
+    pairs.push({ lx: x + px, lz: z + pz, rx: x - px, rz: z - pz, dist });
+  }
+  return { pairs };
+}
+
+/**
+ * Jittered-grid sampling inside a polygon. Cheaper than Poisson-disk but
+ * visually close: regular spacing with +-45% jitter avoids both clumping
+ * and visible grid alignment. Returns [x, z] points.
+ */
+export function scatterInPolygon(poly: Vec2[], spacing: number, rng: () => number, keep?: (x: number, z: number) => boolean): Vec2[] {
+  const { minX, minZ, maxX, maxZ } = polygonBounds(poly);
+  const out: Vec2[] = [];
+  for (let gz = minZ; gz <= maxZ; gz += spacing) {
+    for (let gx = minX; gx <= maxX; gx += spacing) {
+      const x = gx + (rng() - 0.5) * spacing * 0.9;
+      const z = gz + (rng() - 0.5) * spacing * 0.9;
+      if (!pointInPolygon(x, z, poly)) continue;
+      if (keep && !keep(x, z)) continue;
+      out.push([x, z]);
+    }
+  }
+  return out;
+}
+
+/**
+ * Fit an oriented rectangle to a footprint by testing each edge direction
+ * and keeping the smallest-area box (rotating-calipers-lite). Returns the
+ * box corners (CCW), its axes and how well the footprint fills it.
+ * Used to decide gable-roof orientation: ridge runs along the long axis.
+ */
+export function orientedBoundingBox(poly: Vec2[]): {
+  corners: Vec2[];
+  longAxis: Vec2;
+  shortAxis: Vec2;
+  longLen: number;
+  shortLen: number;
+  /** footprint area / box area in [0..1] — 1 means perfectly rectangular. */
+  fill: number;
+} {
+  let best: { angle: number; area: number; minU: number; maxU: number; minV: number; maxV: number } | null = null;
+
+  for (let i = 0; i < poly.length; i++) {
+    const j = (i + 1) % poly.length;
+    const ex = poly[j][0] - poly[i][0];
+    const ez = poly[j][1] - poly[i][1];
+    const elen = Math.hypot(ex, ez);
+    if (elen < 1e-6) continue;
+    const ux = ex / elen;
+    const uz = ez / elen;
+    // Project all points onto (u, v) where v is u rotated 90deg.
+    let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+    for (const [x, z] of poly) {
+      const u = x * ux + z * uz;
+      const v = -x * uz + z * ux;
+      if (u < minU) minU = u;
+      if (u > maxU) maxU = u;
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+    const area = (maxU - minU) * (maxV - minV);
+    if (!best || area < best.area) {
+      best = { angle: Math.atan2(uz, ux), area, minU, maxU, minV, maxV };
+    }
+  }
+
+  // Degenerate fallback: axis-aligned box.
+  if (!best) {
+    const { minX, minZ, maxX, maxZ } = polygonBounds(poly);
+    best = { angle: 0, area: (maxX - minX) * (maxZ - minZ), minU: minX, maxU: maxX, minV: minZ, maxV: maxZ };
+  }
+
+  const cos = Math.cos(best.angle);
+  const sin = Math.sin(best.angle);
+  const toXZ = (u: number, v: number): Vec2 => [u * cos - v * sin, u * sin + v * cos];
+
+  const du = best.maxU - best.minU;
+  const dv = best.maxV - best.minV;
+  const corners: Vec2[] = [
+    toXZ(best.minU, best.minV),
+    toXZ(best.maxU, best.minV),
+    toXZ(best.maxU, best.maxV),
+    toXZ(best.minU, best.maxV),
+  ];
+
+  const uAxis: Vec2 = [cos, sin];
+  const vAxis: Vec2 = [-sin, cos];
+  const fill = best.area > 1e-6 ? polygonArea(poly) / best.area : 0;
+
+  return du >= dv
+    ? { corners, longAxis: uAxis, shortAxis: vAxis, longLen: du, shortLen: dv, fill }
+    : { corners, longAxis: vAxis, shortAxis: uAxis, longLen: dv, shortLen: du, fill };
+}

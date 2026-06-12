@@ -1,0 +1,178 @@
+/**
+ * Entry point: load world.json, build the scene, wire physics + effects,
+ * run the loop. Physics steps at a fixed 60 Hz inside an accumulator;
+ * rendering runs at display refresh.
+ */
+
+import RAPIER from "@dimforge/rapier3d-compat";
+import * as THREE from "three";
+import { buildBuildings } from "./buildings";
+import { createComposer } from "./effects";
+import { buildLamps } from "./lamps";
+import { buildStaticColliders, Player } from "./player";
+import { buildRoads } from "./roads";
+import { DayNight } from "./sky";
+import { Terrain } from "./terrain";
+import type { WorldData } from "./types";
+import { Hud, showError } from "./ui";
+import { buildVegetation } from "./vegetation";
+import { buildWater } from "./water";
+import { Weather } from "./weather";
+
+const PHYSICS_DT = 1 / 60;
+
+async function init(): Promise<void> {
+  const [world] = await Promise.all([
+    fetch("./world.json").then((r) => {
+      if (!r.ok) throw new Error(`world.json missing (${r.status}) — run tools/extract_world.py first`);
+      return r.json() as Promise<WorldData>;
+    }),
+    RAPIER.init(),
+  ]);
+
+  const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
+  // Cap DPR at 2: retina at full 2x+ DPR with AO is the main MacBook killer.
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.toneMapping = THREE.NoToneMapping; // ACES happens in the composer
+  document.body.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 5000);
+
+  // --- World construction ---------------------------------------------------
+  const terrain = new Terrain(world);
+  scene.add(terrain.mesh);
+
+  const buildings = buildBuildings(world, (x, z) => terrain.heightAt(x, z));
+  scene.add(buildings.group);
+
+  scene.add(buildRoads(world, (x, z) => terrain.heightAt(x, z)));
+
+  const vegetation = buildVegetation(world, (x, z) => terrain.heightAt(x, z));
+  scene.add(vegetation.group);
+
+  const water = buildWater(world, terrain);
+  scene.add(water.group);
+
+  const dayNight = new DayNight(scene, renderer);
+  // High enough to cross bloom's 1.0 luminance threshold at night exposure.
+  dayNight.addNightEmissive(buildings.litGlass, 3.5);
+
+  const lamps = buildLamps(world, (x, z) => terrain.heightAt(x, z), dayNight);
+  scene.add(lamps.group);
+
+  const weather = new Weather(scene);
+
+  // --- Physics ----------------------------------------------------------------
+  const physics = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+  buildStaticColliders(physics, terrain.colliderData(), { vertices: buildings.colliderVertices, indices: buildings.colliderIndices }, vegetation.treeColliders);
+
+  // Spawn on the road point closest to the tile center — guaranteed to be
+  // outdoors and walkable (v1 lesson: never spawn inside a building).
+  let spawn = new THREE.Vector3(0, terrain.heightAt(0, 0) + 2, 0);
+  let bestDist = Infinity;
+  for (const road of world.roads) {
+    for (const [x, z] of road.path) {
+      const d = x * x + z * z;
+      if (d < bestDist) {
+        bestDist = d;
+        spawn = new THREE.Vector3(x, terrain.heightAt(x, z) + 1.5, z);
+      }
+    }
+  }
+  // Debug/verification hooks: ?x=…&z=…&yaw=…&hours=…&weather=rain
+  const params = new URLSearchParams(location.search);
+  if (params.has("x") || params.has("z")) {
+    const px = parseFloat(params.get("x") ?? "0");
+    const pz = parseFloat(params.get("z") ?? "0");
+    spawn = new THREE.Vector3(px, terrain.heightAt(px, pz) + 1.5, pz);
+  }
+  const player = new Player(physics, spawn, camera, renderer.domElement);
+  if (params.has("yaw")) player.yaw = parseFloat(params.get("yaw")!);
+
+  // --- Post + HUD ---------------------------------------------------------------
+  const composer = createComposer(renderer, scene, camera);
+  const hud = new Hud(world.name);
+
+  // --- Time of day state ----------------------------------------------------------
+  let hours = params.has("hours") ? parseFloat(params.get("hours")!) : 10;
+  let timeSpeed = 60; // game-seconds per real-second (x60: 1 game-min/sec)
+  let timePaused = false;
+  const weatherParam = params.get("weather");
+  if (weatherParam === "rain" || weatherParam === "snow") weather.set(weatherParam, true);
+
+  window.addEventListener("keydown", (e) => {
+    switch (e.code) {
+      case "KeyC":
+        hud.setStatus(weather.cycle(), timeSpeed, timePaused);
+        break;
+      case "KeyP":
+        timePaused = !timePaused;
+        hud.setStatus(weather.kind, timeSpeed, timePaused);
+        break;
+      case "BracketLeft":
+        timeSpeed = Math.max(1, timeSpeed / 2);
+        hud.setStatus(weather.kind, timeSpeed, timePaused);
+        break;
+      case "BracketRight":
+        timeSpeed = Math.min(1920, timeSpeed * 2);
+        hud.setStatus(weather.kind, timeSpeed, timePaused);
+        break;
+      case "Digit1": hours = 7; break;
+      case "Digit2": hours = 12; break;
+      case "Digit3": hours = 18.5; break;
+      case "Digit4": hours = 0; break;
+    }
+  });
+
+  window.addEventListener("resize", () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    composer.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  // --- Loop -------------------------------------------------------------------------
+  let accumulator = 0;
+  let last = performance.now();
+  let elapsed = 0;
+
+  renderer.setAnimationLoop(() => {
+    const now = performance.now();
+    // Clamp huge gaps (tab switch) so physics doesn't spiral.
+    const dt = Math.min(0.1, (now - last) / 1000);
+    last = now;
+    elapsed += dt;
+
+    accumulator += dt;
+    while (accumulator >= PHYSICS_DT) {
+      player.step(PHYSICS_DT);
+      accumulator -= PHYSICS_DT;
+    }
+    player.syncCamera();
+
+    if (!timePaused) {
+      hours = (hours + (dt * timeSpeed) / 3600) % 24;
+    }
+
+    dayNight.update(hours, player.position, weather.overcast);
+    lamps.update(player.position, dayNight.nightFactor);
+    weather.update(dt, elapsed, camera.position);
+    vegetation.update(elapsed);
+    water.update(elapsed);
+
+    hud.setTime(hours);
+    hud.tickFps(now);
+    composer.render(dt);
+  });
+
+  hud.setStatus("clear", timeSpeed, false);
+}
+
+init().catch((err) => {
+  console.error(err);
+  showError(`Failed to start:\n\n${err.message ?? err}`);
+});

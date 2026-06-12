@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""
+Extract a "world tile" from OSM + SRTM data for the Three.js explorer.
+
+Unlike osm-explorer v1 (which built meshes in Python and exported .glb for
+Godot), v2 extracts only *semantic* data — footprints, polylines, heights,
+tags — and writes a compact world.json. All geometry, materials and effects
+are built at runtime in TypeScript, where we have PBR materials, procedural
+textures and GPU instancing.
+
+Pipeline:
+    config.json (lat/lon/size)
+      -> osmium extract (clips bbox out of the 1.9 GB Poland PBF in seconds)
+      -> pyosmium parse (buildings, roads, water, landuse, trees, lamps)
+      -> rasterio DEM sample (SRTM 90m GeoTIFF, bilinear resample to 2 m grid)
+      -> web/public/world.json
+
+Coordinates in the output are local meters relative to the configured center:
++X = east, +Z = south (so -Z = north). This matches Three.js camera-forward
+(-Z) convention and is identical to what v1 used for Godot.
+
+Usage:
+    python extract_world.py                 # uses ../config.json
+    python extract_world.py --lat 52.48 --lon 17.21 --size 500 --name Foo
+"""
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import osmium
+import rasterio
+from rasterio.transform import Affine
+from rasterio.warp import reproject, Resampling
+from rasterio.windows import from_bounds
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+
+PROJECT_ROOT = Path(__file__).parent.parent
+CONFIG_PATH = PROJECT_ROOT / "config.json"
+CACHE_DIR = PROJECT_ROOT / "cache"
+OUTPUT_PATH = PROJECT_ROOT / "web" / "public" / "world.json"
+
+OSM_PBF = Path("/Users/olek/projects/llm/input/osm/poland-latest.osm.pbf")
+DEM_TIF = Path("/Users/olek/projects/llm/input/elevation/srtm/poland-srtm3-90m.tif")
+
+CLIP_PBF = CACHE_DIR / "clip.osm.pbf"
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+# Terrain grid resolution. 2 m/px over a 500 m tile gives a 251x251 grid
+# (~63k heights, ~350 KB of JSON) — plenty for SRTM 90m source data, which
+# we bilinearly oversample anyway.
+TERRAIN_RESOLUTION = 2.0
+
+# Storey height used when OSM gives building:levels but not height.
+# Polish residential construction averages ~2.8 m floor-to-floor.
+METERS_PER_LEVEL = 2.8
+
+# Default road widths (meters) by highway class. Same table as v1,
+# loosely based on Polish road design standards (Dz.U. 2022 poz. 1518).
+ROAD_WIDTHS = {
+    "motorway": 14.0, "trunk": 10.0, "primary": 9.0,
+    "secondary": 8.0, "tertiary": 7.0, "residential": 5.0,
+    "living_street": 4.0, "service": 3.5, "track": 2.5,
+    "path": 1.5, "footway": 1.5, "cycleway": 2.0,
+    "unclassified": 5.0, "pedestrian": 4.0,
+}
+DEFAULT_ROAD_WIDTH = 5.0
+
+# Unpaved surfaces render with a gravel texture instead of asphalt.
+UNPAVED_HIGHWAYS = {"track", "path", "bridleway"}
+UNPAVED_SURFACES = {"gravel", "dirt", "ground", "unpaved", "sand", "grass", "compacted", "fine_gravel"}
+
+# Landuse/natural values treated as forest (tree-filled at runtime).
+FOREST_TAGS = {("landuse", "forest"), ("natural", "wood")}
+
+# Landuse/natural values treated as open grass (denser grass tufts, meadow tint).
+GRASS_TAGS = {
+    ("landuse", "meadow"), ("landuse", "grass"), ("landuse", "village_green"),
+    ("natural", "grassland"), ("natural", "scrub"), ("leisure", "park"),
+}
+
+# Farmland gets its own tint (plowed-field brown/yellow mix).
+FARMLAND_TAGS = {("landuse", "farmland"), ("landuse", "orchard"), ("landuse", "vineyard")}
+
+
+# ---------------------------------------------------------------------------
+# Config / CLI
+# ---------------------------------------------------------------------------
+
+def load_config(argv=None):
+    """Merge config.json with CLI overrides. CLI wins."""
+    parser = argparse.ArgumentParser(description="Extract OSM world tile")
+    parser.add_argument("--lat", type=float, help="Center latitude")
+    parser.add_argument("--lon", type=float, help="Center longitude")
+    parser.add_argument("--size", type=float, help="Tile size in meters (square)")
+    parser.add_argument("--name", type=str, help="Display name of the place")
+    parser.add_argument("--output", type=str, help="Output JSON path")
+    args = parser.parse_args(argv)
+
+    config = {}
+    if CONFIG_PATH.exists():
+        with open(CONFIG_PATH) as f:
+            config = json.load(f)
+
+    lat = args.lat if args.lat is not None else config.get("lat")
+    lon = args.lon if args.lon is not None else config.get("lon")
+    if lat is None or lon is None:
+        print("ERROR: no coordinates. Provide --lat/--lon or create config.json")
+        print("       (copy config.example.json and fill in a place you like)")
+        sys.exit(1)
+
+    return {
+        "name": args.name or config.get("name", "Unnamed"),
+        "lat": lat,
+        "lon": lon,
+        "size": args.size or config.get("size_meters", 500.0),
+        "output": Path(args.output) if args.output else OUTPUT_PATH,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Coordinate conversion (equirectangular — fine for sub-km tiles)
+# ---------------------------------------------------------------------------
+
+def compute_bbox(center_lat, center_lon, half_size_m):
+    """Bounding box (west, south, east, north) for a square tile."""
+    lat_rad = math.radians(center_lat)
+    # 1 deg latitude ~ 111.32 km everywhere; longitude shrinks with cos(lat).
+    m_per_deg_lat = 111320.0
+    m_per_deg_lon = 111320.0 * math.cos(lat_rad)
+    dlat = half_size_m / m_per_deg_lat
+    dlon = half_size_m / m_per_deg_lon
+    return (center_lon - dlon, center_lat - dlat, center_lon + dlon, center_lat + dlat)
+
+
+def latlon_to_local(lat, lon, center_lat, center_lon):
+    """lat/lon -> local meters. +X = east, +Z = south (-Z = north)."""
+    lat_rad = math.radians(center_lat)
+    m_per_deg_lat = 111320.0
+    m_per_deg_lon = 111320.0 * math.cos(lat_rad)
+    x = (lon - center_lon) * m_per_deg_lon
+    z = -(lat - center_lat) * m_per_deg_lat
+    return x, z
+
+
+# ---------------------------------------------------------------------------
+# Tag parsing helpers
+# ---------------------------------------------------------------------------
+
+def parse_height_m(value):
+    """
+    Parse an OSM height-ish tag value to meters.
+    Handles '12', '12.5', '12 m', '12m'. Returns None on garbage.
+    """
+    if not value:
+        return None
+    cleaned = value.strip().lower().removesuffix("m").strip()
+    try:
+        h = float(cleaned)
+    except ValueError:
+        return None
+    # Sanity bounds: ignore obviously broken data (e.g. height=99999).
+    return h if 0.5 <= h <= 200.0 else None
+
+
+def building_height(tags):
+    """
+    Best-effort building height in meters from OSM tags.
+    Priority: height > building:levels (x2.8m) > None (runtime heuristic).
+    Returns (height_or_None, levels_or_None).
+    """
+    h = parse_height_m(tags.get("height") or tags.get("building:height"))
+    levels = None
+    raw_levels = tags.get("building:levels")
+    if raw_levels:
+        try:
+            levels = max(1, min(50, int(float(raw_levels))))
+        except (ValueError, OverflowError):
+            levels = None
+    if h is None and levels is not None:
+        h = levels * METERS_PER_LEVEL
+    return h, levels
+
+
+def building_kind(tags):
+    """
+    Coarse building classification driving runtime materials/heuristics.
+    Priority order follows v1 findings: amenity > building tag.
+    """
+    amenity = tags.get("amenity", "")
+    btype = tags.get("building", "yes")
+    if btype in ("church", "chapel", "cathedral") or amenity == "place_of_worship":
+        return "church"
+    if btype in ("industrial", "warehouse", "hangar") or tags.get("landuse") == "industrial":
+        return "industrial"
+    if btype in ("farm", "barn", "shed", "sty", "cowshed", "stable", "farm_auxiliary"):
+        return "barn"
+    if btype in ("garage", "garages", "carport"):
+        return "garage"
+    if btype in ("apartments", "dormitory") or amenity in ("school", "hospital", "townhall"):
+        return "block"
+    if btype in ("retail", "commercial", "office", "supermarket") or amenity in ("shop", "restaurant", "cafe"):
+        return "commercial"
+    return "house"
+
+
+def road_surface(tags):
+    """'asphalt' or 'gravel' — picks the runtime road texture."""
+    highway = tags.get("highway", "")
+    surface = tags.get("surface", "")
+    if highway in UNPAVED_HIGHWAYS or surface in UNPAVED_SURFACES:
+        return "gravel"
+    return "asphalt"
+
+
+def area_kind(tags):
+    """Classify a closed way into forest / grass / farmland / water / None."""
+    items = set(tags.items())
+    if items & FOREST_TAGS:
+        return "forest"
+    if items & GRASS_TAGS:
+        return "grass"
+    if items & FARMLAND_TAGS:
+        return "farmland"
+    if tags.get("natural") == "water" or tags.get("landuse") in ("reservoir", "basin"):
+        return "water"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# OSM clip + parse
+# ---------------------------------------------------------------------------
+
+def clip_osm(bbox):
+    """osmium CLI clips the bbox out of the full Poland PBF (fast, ~seconds)."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    bbox_str = f"{bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}"
+    cmd = ["osmium", "extract", "--bbox", bbox_str, "--overwrite",
+           str(OSM_PBF), "-o", str(CLIP_PBF)]
+    print(f"Clipping OSM to bbox {bbox_str} ...")
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"osmium extract failed:\n{result.stderr}")
+        sys.exit(1)
+    print(f"  clip: {CLIP_PBF.stat().st_size / 1024:.0f} KB")
+
+
+class WorldHandler(osmium.SimpleHandler):
+    """Collect everything the renderer needs from the clipped PBF."""
+
+    def __init__(self):
+        super().__init__()
+        self.buildings = []
+        self.roads = []
+        self.areas = {"forest": [], "grass": [], "farmland": [], "water": []}
+        self.waterways = []
+        self.trees = []        # individual natural=tree nodes
+        self.lamps = []        # highway=street_lamp nodes
+
+    def node(self, n):
+        tags = dict(n.tags)
+        if not tags:
+            return
+        if tags.get("natural") == "tree":
+            self.trees.append((n.location.lat, n.location.lon))
+        elif tags.get("highway") == "street_lamp":
+            self.lamps.append((n.location.lat, n.location.lon))
+
+    def way(self, w):
+        tags = dict(w.tags)
+        coords = [(n.location.lat, n.location.lon) for n in w.nodes if n.location.valid()]
+        if len(coords) < 2:
+            return
+
+        # building=no is explicit negation, not a building.
+        if tags.get("building", "no") != "no" and len(coords) >= 3:
+            self.buildings.append({"coords": coords, "tags": tags})
+            return
+        if "highway" in tags and tags["highway"] not in ("street_lamp", "proposed", "construction"):
+            self.roads.append({"coords": coords, "tags": tags})
+            return
+        if tags.get("waterway") in ("river", "stream", "canal", "ditch", "drain"):
+            self.waterways.append({"coords": coords, "tags": tags})
+            return
+        kind = area_kind(tags)
+        if kind and len(coords) >= 3:
+            self.areas[kind].append({"coords": coords, "tags": tags})
+
+
+def parse_osm():
+    print("Parsing clipped OSM ...")
+    handler = WorldHandler()
+    handler.apply_file(str(CLIP_PBF), locations=True)
+    print(f"  buildings: {len(handler.buildings)}  roads: {len(handler.roads)}")
+    print(f"  forest: {len(handler.areas['forest'])}  grass: {len(handler.areas['grass'])}"
+          f"  farmland: {len(handler.areas['farmland'])}  water: {len(handler.areas['water'])}")
+    print(f"  waterways: {len(handler.waterways)}  trees: {len(handler.trees)}  lamps: {len(handler.lamps)}")
+    return handler
+
+
+# ---------------------------------------------------------------------------
+# DEM sampling (straight from v1, minus the mesh building)
+# ---------------------------------------------------------------------------
+
+def sample_dem(bbox, center_lat):
+    """
+    Resample the SRTM GeoTIFF onto a regular local grid.
+    Returns (heights row-major north->south, cols, rows, center_elevation).
+    Falls back to a flat grid when the DEM has no coverage here.
+    """
+    min_lon, min_lat, max_lon, max_lat = bbox
+    width_m = (max_lon - min_lon) * 111320.0 * math.cos(math.radians(center_lat))
+    height_m = (max_lat - min_lat) * 111320.0
+    cols = max(2, int(width_m / TERRAIN_RESOLUTION) + 1)
+    rows = max(2, int(height_m / TERRAIN_RESOLUTION) + 1)
+    print(f"Sampling DEM onto {cols}x{rows} grid ({width_m:.0f}m x {height_m:.0f}m) ...")
+
+    if not DEM_TIF.exists():
+        print("  WARNING: DEM file missing — flat terrain")
+        return np.zeros((rows, cols), dtype=np.float32), cols, rows, 0.0
+
+    with rasterio.open(DEM_TIF) as src:
+        # Read with 20% margin: bilinear reprojection needs neighbors beyond
+        # the exact bbox or edge pixels smear (v1 lesson).
+        dlon_buf = (max_lon - min_lon) * 0.2
+        dlat_buf = (max_lat - min_lat) * 0.2
+        window = from_bounds(min_lon - dlon_buf, min_lat - dlat_buf,
+                             max_lon + dlon_buf, max_lat + dlat_buf, src.transform)
+        dem_window = src.read(1, window=window, boundless=True, fill_value=0)
+        win_transform = src.window_transform(window)
+
+        # Mask voids BEFORE bilinear reprojection — afterwards nodata has
+        # blended into neighbors and -32768 spikes poison the terrain.
+        nodata = src.nodata if src.nodata is not None else -32768
+        dem_window = np.where(dem_window == nodata, 0.0, dem_window)
+
+        dst_transform = Affine.translation(min_lon, max_lat) * Affine.scale(
+            (max_lon - min_lon) / cols,
+            (min_lat - max_lat) / rows,  # negative scale: rows advance south
+        )
+        dst = np.empty((rows, cols), dtype=np.float32)
+        reproject(source=dem_window, src_transform=win_transform, src_crs=src.crs,
+                  destination=dst, dst_transform=dst_transform, dst_crs=src.crs,
+                  resampling=Resampling.bilinear)
+
+    if not np.any(dst):
+        print("  WARNING: no DEM coverage at this location — flat terrain")
+    center_elev = float(dst[rows // 2, cols // 2])
+    print(f"  center elevation: {center_elev:.1f} m, range "
+          f"[{float(dst.min()):.1f}, {float(dst.max()):.1f}]")
+    return dst, cols, rows, center_elev
+
+
+# ---------------------------------------------------------------------------
+# Conversion to local-space output records
+# ---------------------------------------------------------------------------
+
+def to_local_ring(coords, center_lat, center_lon):
+    """Convert a lat/lon ring to local [x, z] pairs, dropping the closing dup."""
+    pts = [latlon_to_local(la, lo, center_lat, center_lon) for la, lo in coords]
+    if len(pts) > 1 and pts[0] == pts[-1]:
+        pts = pts[:-1]
+    return [[round(x, 2), round(z, 2)] for x, z in pts]
+
+
+def to_local_path(coords, center_lat, center_lon):
+    return [[round(x, 2), round(z, 2)]
+            for x, z in (latlon_to_local(la, lo, center_lat, center_lon) for la, lo in coords)]
+
+
+def build_world(cfg, osm, heights, cols, rows, center_elev):
+    lat, lon = cfg["lat"], cfg["lon"]
+
+    buildings = []
+    for b in osm.buildings:
+        h, levels = building_height(b["tags"])
+        buildings.append({
+            "footprint": to_local_ring(b["coords"], lat, lon),
+            "height": round(h, 2) if h else None,
+            "levels": levels,
+            "kind": building_kind(b["tags"]),
+            "roofShape": b["tags"].get("roof:shape"),  # null -> runtime heuristic
+            "name": b["tags"].get("name"),
+            "housenumber": b["tags"].get("addr:housenumber"),
+        })
+
+    roads = []
+    for r in osm.roads:
+        hw = r["tags"].get("highway", "residential")
+        roads.append({
+            "path": to_local_path(r["coords"], lat, lon),
+            "highway": hw,
+            "width": ROAD_WIDTHS.get(hw, DEFAULT_ROAD_WIDTH),
+            "surface": road_surface(r["tags"]),
+            "name": r["tags"].get("name"),
+        })
+
+    def rings(kind):
+        return [to_local_ring(a["coords"], lat, lon) for a in osm.areas[kind]]
+
+    waterways = [{
+        "path": to_local_path(w["coords"], lat, lon),
+        # Stream/ditch ~2m, river ~8m — OSM width tag wins when present.
+        "width": parse_height_m(w["tags"].get("width")) or
+                 (8.0 if w["tags"].get("waterway") == "river" else 2.0),
+    } for w in osm.waterways]
+
+    return {
+        "name": cfg["name"],
+        "lat": lat,
+        "lon": lon,
+        "sizeMeters": cfg["size"],
+        "terrain": {
+            "cols": cols,
+            "rows": rows,
+            "resolution": TERRAIN_RESOLUTION,
+            "centerElevation": round(center_elev, 2),
+            # Heights relative to center, cm precision, row-major N->S.
+            "heights": [round(float(v) - center_elev, 2) for v in heights.flatten()],
+        },
+        "buildings": buildings,
+        "roads": roads,
+        "forests": rings("forest"),
+        "grass": rings("grass"),
+        "farmland": rings("farmland"),
+        "water": rings("water"),
+        "waterways": waterways,
+        "trees": [[round(x, 2), round(z, 2)] for x, z in
+                  (latlon_to_local(la, lo, lat, lon) for la, lo in osm.trees)],
+        "lamps": [[round(x, 2), round(z, 2)] for x, z in
+                  (latlon_to_local(la, lo, lat, lon) for la, lo in osm.lamps)],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main(argv=None):
+    cfg = load_config(argv)
+    print(f"=== OSM Explorer 2: {cfg['name']} ===")
+    print(f"Center: {cfg['lat']:.6f}, {cfg['lon']:.6f}  tile: {cfg['size']:.0f}m")
+
+    bbox = compute_bbox(cfg["lat"], cfg["lon"], cfg["size"] / 2)
+    clip_osm(bbox)
+    osm = parse_osm()
+    heights, cols, rows, center_elev = sample_dem(bbox, cfg["lat"])
+
+    world = build_world(cfg, osm, heights, cols, rows, center_elev)
+
+    out = cfg["output"]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "w") as f:
+        json.dump(world, f, separators=(",", ":"))
+    print(f"Saved: {out} ({out.stat().st_size / (1024 * 1024):.1f} MB)")
+
+
+if __name__ == "__main__":
+    main()

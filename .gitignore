@@ -1,0 +1,14 @@
+# Coordinates are private — share config.example.json instead.
+config.json
+
+# Generated data (cheap to regenerate from the OSM/SRTM inputs).
+cache/
+web/public/world.json
+
+# Toolchains
+tools/.venv/
+tools/__pycache__/
+web/node_modules/
+web/dist/
+
+.DS_Store

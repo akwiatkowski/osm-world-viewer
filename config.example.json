@@ -1,0 +1,7 @@
+{
+  "_comment": "Copy to config.json and set your coordinates. config.json is gitignored.",
+  "name": "My Village",
+  "lat": 52.0,
+  "lon": 19.0,
+  "size_meters": 500
+}

@@ -1,0 +1,125 @@
+"""Unit tests for the pure helpers in extract_world.py (no I/O, no OSM data)."""
+
+import math
+
+import pytest
+
+from extract_world import (
+    area_kind,
+    building_height,
+    building_kind,
+    compute_bbox,
+    latlon_to_local,
+    parse_height_m,
+    road_surface,
+)
+
+
+class TestCoordinates:
+    def test_bbox_is_centered_and_ordered(self):
+        west, south, east, north = compute_bbox(52.0, 17.0, 250)
+        assert west < 17.0 < east
+        assert south < 52.0 < north
+
+    def test_bbox_spans_requested_meters(self):
+        half = 250
+        west, south, east, north = compute_bbox(52.0, 17.0, half)
+        # Latitude: 1 deg ~ 111.32 km.
+        assert (north - south) * 111320 == pytest.approx(2 * half, rel=0.01)
+        # Longitude shrinks with cos(lat).
+        assert (east - west) * 111320 * math.cos(math.radians(52)) == pytest.approx(2 * half, rel=0.01)
+
+    def test_local_axes_point_east_and_south(self):
+        # A point north of center must have negative z (Three.js -Z = north).
+        x, z = latlon_to_local(52.001, 17.0, 52.0, 17.0)
+        assert x == pytest.approx(0)
+        assert z < 0
+        # A point east of center must have positive x.
+        x, z = latlon_to_local(52.0, 17.001, 52.0, 17.0)
+        assert x > 0
+        assert z == pytest.approx(0)
+
+    def test_roundtrip_distance(self):
+        x, z = latlon_to_local(52.001, 17.001, 52.0, 17.0)
+        # ~111m north, ~68.5m east at 52N.
+        assert abs(z) == pytest.approx(111.32, rel=0.01)
+        assert x == pytest.approx(68.5, rel=0.02)
+
+
+class TestHeightParsing:
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [
+            ("12", 12.0),
+            ("12.5", 12.5),
+            ("12 m", 12.0),
+            ("12m", 12.0),
+            (None, None),
+            ("", None),
+            ("tall", None),
+            ("99999", None),  # sanity bound
+            ("0.1", None),  # below minimum plausible height
+        ],
+    )
+    def test_parse_height_m(self, raw, expected):
+        assert parse_height_m(raw) == expected
+
+    def test_height_tag_wins(self):
+        h, levels = building_height({"height": "9", "building:levels": "1"})
+        assert h == 9.0
+        assert levels == 1
+
+    def test_levels_fallback(self):
+        h, levels = building_height({"building:levels": "2"})
+        assert h == pytest.approx(5.6)  # 2 x 2.8 m/level
+        assert levels == 2
+
+    def test_no_tags(self):
+        assert building_height({}) == (None, None)
+
+    def test_garbage_levels(self):
+        h, levels = building_height({"building:levels": "many"})
+        assert h is None
+        assert levels is None
+
+
+class TestClassification:
+    def test_amenity_overrides_building_tag(self):
+        # v1 finding: amenity tags always override the building tag.
+        assert building_kind({"building": "yes", "amenity": "place_of_worship"}) == "church"
+
+    @pytest.mark.parametrize(
+        "tags,expected",
+        [
+            ({"building": "church"}, "church"),
+            ({"building": "barn"}, "barn"),
+            ({"building": "garage"}, "garage"),
+            ({"building": "apartments"}, "block"),
+            ({"building": "retail"}, "commercial"),
+            ({"building": "industrial"}, "industrial"),
+            ({"building": "yes"}, "house"),
+        ],
+    )
+    def test_building_kinds(self, tags, expected):
+        assert building_kind(tags) == expected
+
+    @pytest.mark.parametrize(
+        "tags,expected",
+        [
+            ({"landuse": "forest"}, "forest"),
+            ({"natural": "wood"}, "forest"),
+            ({"landuse": "meadow"}, "grass"),
+            ({"leisure": "park"}, "grass"),
+            ({"landuse": "farmland"}, "farmland"),
+            ({"natural": "water"}, "water"),
+            ({"landuse": "residential"}, None),
+        ],
+    )
+    def test_area_kinds(self, tags, expected):
+        assert area_kind(tags) == expected
+
+    def test_road_surface(self):
+        assert road_surface({"highway": "track"}) == "gravel"
+        assert road_surface({"highway": "residential", "surface": "gravel"}) == "gravel"
+        assert road_surface({"highway": "residential"}) == "asphalt"
+        assert road_surface({"highway": "primary", "surface": "asphalt"}) == "asphalt"

@@ -574,12 +574,17 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
   const group = new THREE.Group();
   group.name = "buildings";
 
+  const plaster = plasterTexture();
+  const plank = plankTexture();
+  const brick = brickTexture();
+  const tile = roofTileTexture();
+  const metal = metalRoofTexture();
   const wallMats: [GeoBuilder, THREE.MeshStandardMaterial][] = [
-    [plasterWalls, new THREE.MeshStandardMaterial({ map: plasterTexture(), vertexColors: true, roughness: 0.9 })],
-    [plankWalls, new THREE.MeshStandardMaterial({ map: plankTexture(), vertexColors: true, roughness: 0.85 })],
-    [brickWalls, new THREE.MeshStandardMaterial({ map: brickTexture(), vertexColors: true, roughness: 0.9 })],
-    [tileRoofs, new THREE.MeshStandardMaterial({ map: roofTileTexture(), vertexColors: true, roughness: 0.8 })],
-    [flatRoofs, new THREE.MeshStandardMaterial({ map: metalRoofTexture(), vertexColors: true, roughness: 0.6, metalness: 0.3 })],
+    [plasterWalls, new THREE.MeshStandardMaterial({ ...plaster, vertexColors: true, roughness: 0.9 })],
+    [plankWalls, new THREE.MeshStandardMaterial({ ...plank, vertexColors: true, roughness: 0.85 })],
+    [brickWalls, new THREE.MeshStandardMaterial({ ...brick, vertexColors: true, roughness: 0.9 })],
+    [tileRoofs, new THREE.MeshStandardMaterial({ ...tile, vertexColors: true, roughness: 0.8 })],
+    [flatRoofs, new THREE.MeshStandardMaterial({ ...metal, vertexColors: true, roughness: 0.6, metalness: 0.3 })],
   ];
 
   const colliderPos: number[] = [];

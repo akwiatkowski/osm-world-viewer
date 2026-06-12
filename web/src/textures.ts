@@ -26,6 +26,56 @@ function toTexture(canvas: HTMLCanvasElement, repeatMeters: number): THREE.Textu
   return tex;
 }
 
+/** Albedo + matching normal map drawn from the same layout pass. */
+export interface SurfaceMaps {
+  map: THREE.Texture;
+  normalMap: THREE.Texture;
+}
+
+/**
+ * Convert a grayscale height canvas (white = high) into a tangent-space
+ * normal map. Central differences with wrap-around indexing keep the result
+ * tileable. Height spans only 0..1, so `strength` scales the gradients into
+ * visible slopes — typical values 2..6.
+ */
+function heightToNormalTexture(heightCanvas: HTMLCanvasElement, strength: number, repeatMeters: number): THREE.Texture {
+  const size = heightCanvas.width;
+  const src = heightCanvas.getContext("2d")!.getImageData(0, 0, size, size).data;
+  // Red channel as height; wrap indices so edge gradients match the tiling.
+  const h = (x: number, y: number) => src[((((y % size) + size) % size) * size + (((x % size) + size) % size)) * 4] / 255;
+
+  const [canvas, ctx] = makeCanvas(size);
+  const img = ctx.createImageData(size, size);
+  const d = img.data;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const gx = (h(x + 1, y) - h(x - 1, y)) / 2;
+      const gy = (h(x, y + 1) - h(x, y - 1)) / 2;
+      // Normal tilts away from high ground: n = (-dh/du, -dh/dv, 1).
+      // CanvasTexture flips Y, so canvas +y is UV -v and green gets +gy.
+      const nx = -gx * strength;
+      const ny = gy * strength;
+      const inv = 1 / Math.hypot(nx, ny, 1);
+      const i = (y * size + x) * 4;
+      d[i] = Math.round(127.5 + 127.5 * nx * inv);
+      d[i + 1] = Math.round(127.5 + 127.5 * ny * inv);
+      d[i + 2] = Math.round(127.5 + 127.5 * inv);
+      d[i + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  // Normal maps are linear vectors, not sRGB colors.
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.anisotropy = 8;
+  // Must match the albedo repeat — three.js shares one UV transform per material.
+  tex.repeat.set(1 / repeatMeters, 1 / repeatMeters);
+  return tex;
+}
+
 /** Sprinkle per-pixel brightness noise over the current canvas content. */
 function addNoise(ctx: CanvasRenderingContext2D, size: number, amount: number, rng: () => number): void {
   const img = ctx.getImageData(0, 0, size, size);
@@ -40,56 +90,79 @@ function addNoise(ctx: CanvasRenderingContext2D, size: number, amount: number, r
 }
 
 /** Light plaster wall — near-white so vertex colors tint it per building. */
-export function plasterTexture(): THREE.Texture {
+export function plasterTexture(): SurfaceMaps {
   const size = 256;
   const rng = makeRng(101);
   const [canvas, ctx] = makeCanvas(size);
+  const [hCanvas, hctx] = makeCanvas(size);
   ctx.fillStyle = "#e8e4dc";
   ctx.fillRect(0, 0, size, size);
-  // Faint vertical weathering streaks.
+  hctx.fillStyle = "#808080";
+  hctx.fillRect(0, 0, size, size);
+  // Faint vertical weathering streaks — shallow grooves in the height map.
   for (let i = 0; i < 30; i++) {
     const x = rng() * size;
-    ctx.fillStyle = `rgba(120, 115, 105, ${0.03 + rng() * 0.05})`;
-    ctx.fillRect(x, 0, 1 + rng() * 3, size);
+    const alpha = 0.03 + rng() * 0.05;
+    const w = 1 + rng() * 3;
+    ctx.fillStyle = `rgba(120, 115, 105, ${alpha})`;
+    ctx.fillRect(x, 0, w, size);
+    hctx.fillStyle = `rgba(0, 0, 0, ${alpha * 2})`;
+    hctx.fillRect(x, 0, w, size);
   }
   addNoise(ctx, size, 0.04, rng);
-  return toTexture(canvas, 3);
+  // Stucco grain: pure per-pixel height noise, no color counterpart needed.
+  addNoise(hctx, size, 0.06, rng);
+  return { map: toTexture(canvas, 3), normalMap: heightToNormalTexture(hCanvas, 2.5, 3) };
 }
 
 /** Weathered vertical wood planks for barns and sheds. */
-export function plankTexture(): THREE.Texture {
+export function plankTexture(): SurfaceMaps {
   const size = 256;
   const rng = makeRng(202);
   const [canvas, ctx] = makeCanvas(size);
+  const [hCanvas, hctx] = makeCanvas(size);
   const plankW = size / 8;
   for (let p = 0; p < 8; p++) {
     const shade = 0.75 + rng() * 0.25;
     ctx.fillStyle = `rgb(${Math.round(125 * shade)}, ${Math.round(95 * shade)}, ${Math.round(68 * shade)})`;
     ctx.fillRect(p * plankW, 0, plankW, size);
-    // Gap between planks.
+    // Each plank sits at a slightly different height (warped old boards).
+    const ph = Math.round(190 * shade);
+    hctx.fillStyle = `rgb(${ph}, ${ph}, ${ph})`;
+    hctx.fillRect(p * plankW, 0, plankW, size);
+    // Gap between planks — deep groove.
     ctx.fillStyle = "rgba(40, 30, 22, 0.8)";
     ctx.fillRect(p * plankW, 0, 2, size);
-    // Wood grain lines.
+    hctx.fillStyle = "#000000";
+    hctx.fillRect(p * plankW, 0, 2, size);
+    // Wood grain lines: same path scratched into both canvases.
     for (let g = 0; g < 4; g++) {
-      ctx.strokeStyle = `rgba(70, 50, 35, ${0.1 + rng() * 0.15})`;
-      ctx.beginPath();
+      const alpha = 0.1 + rng() * 0.15;
       const gx = p * plankW + 4 + rng() * (plankW - 8);
-      ctx.moveTo(gx, 0);
-      ctx.bezierCurveTo(gx + rng() * 6 - 3, size * 0.33, gx + rng() * 6 - 3, size * 0.66, gx, size);
-      ctx.stroke();
+      const grain = new Path2D();
+      grain.moveTo(gx, 0);
+      grain.bezierCurveTo(gx + rng() * 6 - 3, size * 0.33, gx + rng() * 6 - 3, size * 0.66, gx, size);
+      ctx.strokeStyle = `rgba(70, 50, 35, ${alpha})`;
+      ctx.stroke(grain);
+      hctx.strokeStyle = `rgba(0, 0, 0, ${alpha * 1.5})`;
+      hctx.stroke(grain);
     }
   }
   addNoise(ctx, size, 0.05, rng);
-  return toTexture(canvas, 3);
+  addNoise(hctx, size, 0.03, rng);
+  return { map: toTexture(canvas, 3), normalMap: heightToNormalTexture(hCanvas, 4, 3) };
 }
 
 /** Red brick — for industrial and commercial walls. */
-export function brickTexture(): THREE.Texture {
+export function brickTexture(): SurfaceMaps {
   const size = 256;
   const rng = makeRng(303);
   const [canvas, ctx] = makeCanvas(size);
+  const [hCanvas, hctx] = makeCanvas(size);
   ctx.fillStyle = "#b0a8a0"; // mortar
   ctx.fillRect(0, 0, size, size);
+  hctx.fillStyle = "#555555"; // mortar joints are recessed
+  hctx.fillRect(0, 0, size, size);
   const rows = 12;
   const brickH = size / rows;
   const brickW = brickH * 2.2;
@@ -99,19 +172,27 @@ export function brickTexture(): THREE.Texture {
       const shade = 0.8 + rng() * 0.35;
       ctx.fillStyle = `rgb(${Math.round(146 * shade)}, ${Math.round(74 * shade)}, ${Math.round(58 * shade)})`;
       ctx.fillRect(x + offset + 1.5, r * brickH + 1.5, brickW - 3, brickH - 3);
+      // Brick faces sit proud of the mortar, each at a slightly uneven depth.
+      const bh = Math.round(175 + 55 * (shade - 0.8));
+      hctx.fillStyle = `rgb(${bh}, ${bh}, ${bh})`;
+      hctx.fillRect(x + offset + 1.5, r * brickH + 1.5, brickW - 3, brickH - 3);
     }
   }
   addNoise(ctx, size, 0.04, rng);
-  return toTexture(canvas, 2.5);
+  addNoise(hctx, size, 0.03, rng);
+  return { map: toTexture(canvas, 2.5), normalMap: heightToNormalTexture(hCanvas, 3.5, 2.5) };
 }
 
 /** Scalloped ceramic roof tiles — near-white base, tinted terracotta per roof. */
-export function roofTileTexture(): THREE.Texture {
+export function roofTileTexture(): SurfaceMaps {
   const size = 256;
   const rng = makeRng(404);
   const [canvas, ctx] = makeCanvas(size);
+  const [hCanvas, hctx] = makeCanvas(size);
   ctx.fillStyle = "#d8d0c8";
   ctx.fillRect(0, 0, size, size);
+  hctx.fillStyle = "#666666";
+  hctx.fillRect(0, 0, size, size);
   const rows = 10;
   const tileH = size / rows;
   const tileW = tileH * 1.4;
@@ -121,39 +202,60 @@ export function roofTileTexture(): THREE.Texture {
       const shade = 0.82 + rng() * 0.3;
       ctx.fillStyle = `rgb(${Math.round(216 * shade)}, ${Math.round(208 * shade)}, ${Math.round(200 * shade)})`;
       // Rounded tile bottom edge: arc shadow then highlight.
-      ctx.beginPath();
-      ctx.moveTo(x + offset, r * tileH);
-      ctx.lineTo(x + offset + tileW, r * tileH);
-      ctx.lineTo(x + offset + tileW, (r + 1) * tileH - 3);
-      ctx.arc(x + offset + tileW / 2, (r + 1) * tileH - 3, tileW / 2, 0, Math.PI);
-      ctx.closePath();
-      ctx.fill();
+      const tile = new Path2D();
+      tile.moveTo(x + offset, r * tileH);
+      tile.lineTo(x + offset + tileW, r * tileH);
+      tile.lineTo(x + offset + tileW, (r + 1) * tileH - 3);
+      tile.arc(x + offset + tileW / 2, (r + 1) * tileH - 3, tileW / 2, 0, Math.PI);
+      tile.closePath();
+      ctx.fill(tile);
+      const lip = new Path2D();
+      lip.arc(x + offset + tileW / 2, (r + 1) * tileH - 3, tileW / 2, 0, Math.PI);
       ctx.strokeStyle = "rgba(60, 45, 40, 0.35)";
       ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.arc(x + offset + tileW / 2, (r + 1) * tileH - 3, tileW / 2, 0, Math.PI);
-      ctx.stroke();
+      ctx.stroke(lip);
+      // Height: each tile rises from where it slips under the row above
+      // down to its exposed bottom edge, with a sharp drop at the lip —
+      // this is what makes the rows read as overlapping ridges.
+      const grad = hctx.createLinearGradient(0, r * tileH, 0, (r + 1) * tileH);
+      grad.addColorStop(0, "#525252");
+      grad.addColorStop(1, "#e6e6e6");
+      hctx.fillStyle = grad;
+      hctx.fill(tile);
+      hctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
+      hctx.lineWidth = 1.5;
+      hctx.stroke(lip);
     }
   }
   addNoise(ctx, size, 0.03, rng);
-  return toTexture(canvas, 2.5);
+  addNoise(hctx, size, 0.02, rng);
+  return { map: toTexture(canvas, 2.5), normalMap: heightToNormalTexture(hCanvas, 4, 2.5) };
 }
 
 /** Standing-seam metal roof for industrial/garage flat roofs. */
-export function metalRoofTexture(): THREE.Texture {
+export function metalRoofTexture(): SurfaceMaps {
   const size = 256;
   const rng = makeRng(505);
   const [canvas, ctx] = makeCanvas(size);
+  const [hCanvas, hctx] = makeCanvas(size);
   ctx.fillStyle = "#9aa0a4";
   ctx.fillRect(0, 0, size, size);
+  hctx.fillStyle = "#808080";
+  hctx.fillRect(0, 0, size, size);
   for (let x = 0; x < size; x += 32) {
     ctx.fillStyle = "rgba(255,255,255,0.25)";
     ctx.fillRect(x, 0, 2, size);
     ctx.fillStyle = "rgba(30,35,40,0.35)";
     ctx.fillRect(x + 3, 0, 2, size);
+    // Standing seam = raised ridge with the panel dipping just beside it.
+    hctx.fillStyle = "#e8e8e8";
+    hctx.fillRect(x, 0, 3, size);
+    hctx.fillStyle = "#606060";
+    hctx.fillRect(x + 3, 0, 2, size);
   }
   addNoise(ctx, size, 0.05, rng);
-  return toTexture(canvas, 3);
+  addNoise(hctx, size, 0.015, rng);
+  return { map: toTexture(canvas, 3), normalMap: heightToNormalTexture(hCanvas, 4, 3) };
 }
 
 /** Asphalt — dark with fine aggregate speckle and subtle patches. */

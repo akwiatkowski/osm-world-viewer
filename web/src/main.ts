@@ -9,7 +9,10 @@ import * as THREE from "three";
 import { buildBackdrop } from "./backdrop";
 import { buildBuildings } from "./buildings";
 import { createComposer, type LookMode } from "./effects";
+import { buildFences } from "./fences";
+import { buildLabels } from "./labels";
 import { buildLamps } from "./lamps";
+import { buildPowerLines } from "./power";
 import { Minimap } from "./minimap";
 import { buildStaticColliders, Player } from "./player";
 import { buildReeds } from "./reeds";
@@ -69,6 +72,17 @@ async function init(): Promise<void> {
   const reeds = buildReeds(world, (x, z) => terrain.heightAt(x, z));
   scene.add(reeds.group);
 
+  // Property boundaries: fences, walls, hedges (walls/fences also collide).
+  const fences = buildFences(world, (x, z) => terrain.heightAt(x, z));
+  scene.add(fences.group);
+
+  // Overhead power lines: poles + catenary wires.
+  scene.add(buildPowerLines(world, (x, z) => terrain.heightAt(x, z)));
+
+  // Floating place & street labels (hidden until toggled with L / panel).
+  const labels = buildLabels(world, (x, z) => terrain.heightAt(x, z));
+  scene.add(labels.group);
+
   const dayNight = new DayNight(scene, renderer, world.lat);
   // High enough to cross bloom's 1.0 luminance threshold at night exposure.
   dayNight.addNightEmissive(buildings.litGlass, 3.5);
@@ -86,6 +100,10 @@ async function init(): Promise<void> {
   // --- Physics ----------------------------------------------------------------
   const physics = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
   buildStaticColliders(physics, terrain.colliderData(), { vertices: buildings.colliderVertices, indices: buildings.colliderIndices }, vegetation.treeColliders);
+  // Walls + fences block movement (hedges are passable, so excluded upstream).
+  if (fences.colliderIndices.length > 0) {
+    physics.createCollider(RAPIER.ColliderDesc.trimesh(fences.colliderVertices, fences.colliderIndices));
+  }
 
   // Spawn on the road point closest to the tile center — guaranteed to be
   // outdoors and walkable (v1 lesson: never spawn inside a building).
@@ -143,6 +161,7 @@ async function init(): Promise<void> {
     vegetation.setSeason(s);
     water.setSeason(s);
     reeds.setSeason(s);
+    fences.setSeason(s);
   };
   applyDay(dayOfYear);
 
@@ -169,6 +188,9 @@ async function init(): Promise<void> {
       case "KeyG":
         lookIdx = (lookIdx + 1) % LOOK_MODES.length;
         setLook(LOOK_MODES[lookIdx]);
+        break;
+      case "KeyL":
+        labels.setVisible(!labels.isVisible());
         break;
       case "Digit1": hours = 7; break;
       case "Digit2": hours = 12; break;
@@ -202,6 +224,7 @@ async function init(): Promise<void> {
     setPaused: (p) => { timePaused = p; },
     setLook: (m) => { lookIdx = LOOK_MODES.indexOf(m); setLook(m); },
     setWeather: (k) => { weather.set(k); },
+    setLabels: (b) => { labels.setVisible(b); },
     setWindDirDeg: (deg) => wind.setDirection(THREE.MathUtils.degToRad(deg)),
     setWindBase: (v) => wind.setBase(v),
     setFogScale: (v) => { dayNight.fogScale = v; },
@@ -219,8 +242,15 @@ async function init(): Promise<void> {
       else canvas.requestPointerLock?.();
     },
   });
-  // Minimap is folded into the panel (rendered only while it's open).
-  const minimap = new Minimap(world.lat, world.lon, panel.minimapContainer());
+  // Minimap is folded into the panel (rendered only while it's open). Clicking
+  // it teleports: clamp to the tile (terrain collider only covers it) and snap
+  // to the ground, keeping the current facing.
+  const teleHalf = world.sizeMeters / 2;
+  const minimap = new Minimap(world.lat, world.lon, panel.minimapContainer(), (x, z) => {
+    const cx = THREE.MathUtils.clamp(x, -teleHalf, teleHalf);
+    const cz = THREE.MathUtils.clamp(z, -teleHalf, teleHalf);
+    player.teleport(new THREE.Vector3(cx, terrain.heightAt(cx, cz) + 1.5, cz));
+  });
 
   // Adaptive quality ladder. A sustained sub-5-fps stall steps DOWN one rung;
   // a sustained comfortable framerate steps back UP, restoring the rung's
@@ -278,6 +308,7 @@ async function init(): Promise<void> {
     vegetation.setSun(sunTravelView, dayNight.sun.color, dayNight.dayFactor);
     water.update(elapsed);
     reeds.update(elapsed);
+    labels.update(camera.position);
 
     hud.tickFps(now);
     if (panel.isOpen()) {
@@ -292,6 +323,7 @@ async function init(): Promise<void> {
         weather: weather.kind,
         seasonName,
         windBase: wind.base,
+        labels: labels.isVisible(),
       });
     }
 

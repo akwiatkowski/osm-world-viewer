@@ -76,6 +76,13 @@ export class Player {
     if (!enabled) this.keys.clear();
   }
 
+  /** Jump to a world position (minimap click). Keeps yaw/pitch, resets fall. */
+  teleport(target: THREE.Vector3): void {
+    this.position.copy(target);
+    this.vy = 0;
+    this.body.setNextKinematicTranslation({ x: target.x, y: target.y, z: target.z });
+  }
+
   /** Fixed-timestep physics update; call from the accumulator loop. */
   step(dt: number): void {
     if (this.flying) {

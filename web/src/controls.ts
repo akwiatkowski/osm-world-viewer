@@ -29,6 +29,8 @@ export interface PanelLive {
   seasonName: string;
   /** Wind base strength, 0..1. */
   windBase: number;
+  /** Floating labels visible (kept in sync with the L key). */
+  labels: boolean;
 }
 
 export interface QualityInitial {
@@ -54,6 +56,7 @@ export interface PanelBindings {
   setPaused(p: boolean): void;
   setLook(m: LookMode): void;
   setWeather(k: WeatherKind): void;
+  setLabels(b: boolean): void;
   setWindDirDeg(deg: number): void;
   setWindBase(v: number): void;
   setFogScale(v: number): void;
@@ -98,6 +101,7 @@ export class ControlPanel {
     pause: HTMLInputElement;
     look: HTMLSelectElement;
     weather: HTMLSelectElement;
+    labels: HTMLInputElement;
     windDir: HTMLInputElement;
     windStr: HTMLInputElement;
     fog: HTMLInputElement;
@@ -124,6 +128,7 @@ export class ControlPanel {
       pause: q("#c-pause"),
       look: q("#c-look"),
       weather: q("#c-weather"),
+      labels: q("#c-labels"),
       windDir: q("#c-winddir"),
       windStr: q("#c-windstr"),
       fog: q("#c-fog"),
@@ -173,6 +178,7 @@ export class ControlPanel {
     if (idle(this.el.pause)) this.el.pause.checked = live.paused;
     if (idle(this.el.look)) this.el.look.value = live.look;
     if (idle(this.el.weather)) this.el.weather.value = live.weather;
+    if (idle(this.el.labels)) this.el.labels.checked = live.labels;
     if (idle(this.el.windStr)) this.el.windStr.value = String(Math.round(live.windBase * 100));
     if (idle(this.el.speed)) {
       const nearest = SPEED_PRESETS.reduce((a, c) => (Math.abs(c - live.timeSpeed) < Math.abs(a - live.timeSpeed) ? c : a));
@@ -244,6 +250,7 @@ export class ControlPanel {
     on("#c-pause", "change", (e) => b.setPaused(e.checked));
     on("#c-look", "change", (e) => b.setLook(e.value as LookMode));
     on("#c-weather", "change", (e) => b.setWeather(e.value as WeatherKind));
+    on("#c-labels", "change", (e) => b.setLabels(e.checked));
     on("#c-winddir", "input", (e) => b.setWindDirDeg(parseFloat(e.value)));
     on("#c-windstr", "input", (e) => b.setWindBase(parseFloat(e.value) / 100));
     on("#c-fog", "input", (e) => b.setFogScale(parseFloat(e.value) / 100));
@@ -304,6 +311,7 @@ export class ControlPanel {
         <select id="c-look">${opt(["physical", "cinematic", "saturated"], ["physical realism", "cinematic", "saturated landscape"])}</select></label>
       <label>Weather
         <select id="c-weather">${opt(["clear", "rain", "snow"])}</select></label>
+      <label class="ck"><input type="checkbox" id="c-labels"> Place &amp; street labels (L)</label>
 
       <div class="grp">Wind</div>
       <label>Direction <input type="range" id="c-winddir" min="0" max="360" step="1" value="0"></label>

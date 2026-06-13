@@ -10,6 +10,9 @@
  * so the view cone direction is simply the camera's forward (x, z).
  *
  * M key cycles zoom (close → mid → far → hidden).
+ *
+ * Clicking the map teleports: the clicked pixel is mapped back through the
+ * slippy projection to local meters and handed to `onTeleport`.
  */
 
 import type * as THREE from "three";
@@ -24,12 +27,20 @@ export class Minimap {
   private readonly tiles = new Map<string, HTMLImageElement | "missing" | "loading">();
   private zoomIdx = 0;
   private lastDraw = 0;
+  // Center of the last draw in global slippy pixels (+ its zoom) — the basis
+  // for inverting a click back to a world position.
+  private lastCenterPx = 0;
+  private lastCenterPy = 0;
 
-  /** @param container the panel slot the map renders into. */
+  /**
+   * @param container the panel slot the map renders into.
+   * @param onTeleport called with local meters (x, z) when the map is clicked.
+   */
   constructor(
     private readonly centerLat: number,
     private readonly centerLon: number,
     container: HTMLElement,
+    onTeleport?: (x: number, z: number) => void,
   ) {
     this.canvas = document.createElement("canvas");
     // Render at 2x for retina crispness; CSS size stays SIZE.
@@ -50,6 +61,40 @@ export class Minimap {
     window.addEventListener("keydown", (e) => {
       if (e.code === "KeyM") this.zoomIdx = (this.zoomIdx + 1) % ZOOMS.length;
     });
+
+    if (onTeleport) {
+      this.canvas.style.cursor = "crosshair";
+      this.canvas.title = "click to teleport";
+      this.canvas.addEventListener("click", (e) => {
+        const rect = this.canvas.getBoundingClientRect();
+        const sx = e.clientX - rect.left;
+        const sy = e.clientY - rect.top;
+        // Ignore clicks outside the circular clip.
+        const dx = sx - SIZE / 2;
+        const dy = sy - SIZE / 2;
+        if (dx * dx + dy * dy > (SIZE / 2) * (SIZE / 2)) return;
+        const [x, z] = this.screenToLocal(sx, sy);
+        onTeleport(x, z);
+      });
+    }
+  }
+
+  /** Inverse of the draw projection: a screen pixel → local meters (x, z). */
+  private screenToLocal(sx: number, sy: number): [number, number] {
+    const zoom = ZOOMS[this.zoomIdx];
+    const n = 2 ** zoom;
+    // Screen pixel → global slippy pixel (the map is centred on the player).
+    const gpx = this.lastCenterPx - SIZE / 2 + sx;
+    const gpy = this.lastCenterPy - SIZE / 2 + sy;
+    // Global slippy pixel → lon/lat (inverse web-mercator).
+    const lon = (gpx / (n * TILE)) * 360 - 180;
+    const latRad = Math.atan(Math.sinh(Math.PI * (1 - (2 * gpy) / (n * TILE))));
+    const lat = (latRad * 180) / Math.PI;
+    // lon/lat → local meters (inverse of toGlobalPixels' first step).
+    const cLatRad = (this.centerLat * Math.PI) / 180;
+    const x = (lon - this.centerLon) * 111320.0 * Math.cos(cLatRad);
+    const z = (this.centerLat - lat) * 111320.0;
+    return [x, z];
   }
 
   /** Local meters -> global slippy pixel coordinates at the given zoom. */
@@ -85,6 +130,8 @@ export class Minimap {
     const ctx = this.ctx;
     const zoom = ZOOMS[this.zoomIdx];
     const [px, py] = this.toGlobalPixels(playerPos.x, playerPos.z, zoom);
+    this.lastCenterPx = px;
+    this.lastCenterPy = py;
 
     ctx.save();
     ctx.beginPath();

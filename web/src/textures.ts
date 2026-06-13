@@ -294,21 +294,35 @@ export function gravelTexture(): THREE.Texture {
 }
 
 /** Ground grass — green noise blobs; terrain tints it via vertex colors. */
-export function groundTexture(): THREE.Texture {
+export function groundMaps(): SurfaceMaps {
   const size = 512;
   const rng = makeRng(808);
   const [canvas, ctx] = makeCanvas(size);
+  const [hCanvas, hctx] = makeCanvas(size);
   ctx.fillStyle = "#7d9159";
   ctx.fillRect(0, 0, size, size);
+  hctx.fillStyle = "#808080"; // mid-grey = flat in the height field
+  hctx.fillRect(0, 0, size, size);
+  // Each speckle is both a color clod and a small height bump (drawn at the
+  // same spot from one rng draw) so the detail normal map matches the albedo.
   for (let i = 0; i < 4000; i++) {
     const g = 0.75 + rng() * 0.5;
+    const x = rng() * size;
+    const y = rng() * size;
+    const r = 1 + rng() * 3.5;
     ctx.fillStyle = `rgba(${Math.round(95 * g)}, ${Math.round(135 * g)}, ${Math.round(70 * g)}, 0.5)`;
     ctx.beginPath();
-    ctx.arc(rng() * size, rng() * size, 1 + rng() * 3.5, 0, Math.PI * 2);
+    ctx.arc(x, y, r, 0, Math.PI * 2);
     ctx.fill();
+    const hv = Math.round(128 + (g - 1) * 95); // lighter clods sit slightly proud
+    hctx.fillStyle = `rgba(${hv}, ${hv}, ${hv}, 0.5)`;
+    hctx.beginPath();
+    hctx.arc(x, y, r, 0, Math.PI * 2);
+    hctx.fill();
   }
   addNoise(ctx, size, 0.04, rng);
-  return toTexture(canvas, 8);
+  addNoise(hctx, size, 0.06, rng);
+  return { map: toTexture(canvas, 8), normalMap: heightToNormalTexture(hCanvas, 1.8, 8) };
 }
 
 /**

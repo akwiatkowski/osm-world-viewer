@@ -7,7 +7,7 @@ import * as THREE from "three";
 import type { Vec2, WaterwayData, WorldData } from "./types";
 import { distSqToPolyline, makeRng, pointInPolygon, polygonBounds } from "./geometry";
 import type { SeasonAppearance } from "./season";
-import { groundTexture } from "./textures";
+import { groundMaps } from "./textures";
 
 /** How far below the surrounding bank a pond bed sits (meters). */
 const WATER_BED_DEPTH = 1.2;
@@ -255,8 +255,10 @@ export class Terrain {
     geo.setIndex(new THREE.BufferAttribute(indices, 1));
     geo.computeVertexNormals();
 
+    const ground = groundMaps();
     const mat = new THREE.MeshStandardMaterial({
-      map: groundTexture(),
+      map: ground.map,
+      normalMap: ground.normalMap,
       vertexColors: true,
       roughness: 0.95,
       metalness: 0,
@@ -315,6 +317,9 @@ export class Terrain {
           "#include <color_fragment>",
           `#include <color_fragment>
           diffuseColor.rgb *= uGroundTint;
+          // Anti-tiling: a broad ~80 m brightness wave breaks up the 8 m albedo
+          // tile so open fields stop reading as a hard grid.
+          diffuseColor.rgb *= 0.88 + 0.24 * csNoise(vCloudXZ * 0.013 + 17.0);
           // Snow is a cool near-white; mixing (not adding) keeps it from blowing out.
           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.90, 0.93, 0.97), uSnow);
           {

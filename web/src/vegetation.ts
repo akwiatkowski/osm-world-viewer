@@ -8,7 +8,7 @@ import * as THREE from "three";
 import type { Vec2, WorldData } from "./types";
 import { distSqToSegment, makeRng, pointInPolygon, polygonBounds, scatterInPolygon } from "./geometry";
 import type { SeasonAppearance } from "./season";
-import { barkTexture, blossomTexture, flowerTexture, foliageTexture, grassBladeTexture, needleTexture, particleTexture } from "./textures";
+import { barkTexture, blossomTexture, flowerTexture, foliageTexture, grassBladeTexture, needleTexture, particleTexture, weedTexture } from "./textures";
 
 // Sized for the 1 km default tile (1 km² of mostly-open ground). Grass at
 // 2.4 m spacing yields ~150k candidates over a full tile, so MAX_GRASS must
@@ -702,6 +702,61 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     group.add(blossomMesh);
   }
 
+  // --- Seasonal fruit: small 3-D fruit in the crowns of some broadleaf trees --
+  // ~30% of deciduous/birch trees bear fruit (apples/plums) — a handful of
+  // instanced icosahedron spheres scattered through the outer crown, one fruit
+  // colour per tree. Visible summer + autumn only (the ripening window); hidden
+  // in spring (blossom time) and winter (bare). No sway — fruit barely move and
+  // the canopy sway is driven by per-vertex height we don't have here.
+  const FRUIT_COLORS = [0xb52f1c, 0xd28a1e, 0x7c2333]; // apple red, yellow, plum
+  const MAX_FRUIT = 16000;
+  const fruitInstances: { x: number; y: number; z: number; color: number; r: number }[] = [];
+  for (const t of treeSpots) {
+    if (t.kind === "conifer" || rng() >= 0.3) continue;
+    const treeY = heightAt(t.x, t.z) - 0.1;
+    const scale = 0.8 + rng() * 0.6; // own scale draw, like blossom
+    const crownCY = treeY + 3.0 * scale; // roughly mid-crown
+    const rx = 1.7 * scale;
+    const ryc = 1.2 * scale;
+    const color = FRUIT_COLORS[(rng() * FRUIT_COLORS.length) | 0]; // one type per tree
+    const n = 6 + ((rng() * 8) | 0); // 6–13 fruit
+    for (let k = 0; k < n && fruitInstances.length < MAX_FRUIT; k++) {
+      // Point on the outer shell of the crown ellipsoid (fruit hang outward).
+      const u = rng() * Math.PI * 2;
+      const vv = Math.acos(2 * rng() - 1);
+      const shell = 0.6 + 0.4 * rng();
+      fruitInstances.push({
+        x: t.x + Math.sin(vv) * Math.cos(u) * rx * shell,
+        y: crownCY + Math.cos(vv) * ryc * shell,
+        z: t.z + Math.sin(vv) * Math.sin(u) * rx * shell,
+        color,
+        r: 0.09 + rng() * 0.05,
+      });
+    }
+  }
+  let fruitMesh: THREE.InstancedMesh | null = null;
+  if (fruitInstances.length > 0) {
+    const fruitGeo = new THREE.IcosahedronGeometry(1, 0);
+    const fruitMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5, flatShading: true });
+    fruitMesh = new THREE.InstancedMesh(fruitGeo, fruitMat, fruitInstances.length);
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const yAxis = new THREE.Vector3(0, 1, 0);
+    const v = new THREE.Vector3();
+    const s = new THREE.Vector3();
+    const c = new THREE.Color();
+    fruitInstances.forEach((f, i) => {
+      q.setFromAxisAngle(yAxis, rng() * Math.PI * 2);
+      m.compose(v.set(f.x, f.y, f.z), q, s.set(f.r, f.r, f.r));
+      fruitMesh!.setMatrixAt(i, m);
+      c.set(f.color);
+      fruitMesh!.setColorAt(i, c);
+    });
+    fruitMesh.castShadow = true;
+    fruitMesh.visible = false; // setSeason reveals it in summer/autumn
+    group.add(fruitMesh);
+  }
+
   // --- Fallen leaves: ground litter under broadleaf trees, autumn only -------
   // Flat foliage cards laid on the terrain around each deciduous/birch trunk
   // (conifers don't shed broadleaf). Shown only in autumn via setSeason — the
@@ -837,6 +892,96 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     group.add(flowerMesh);
   }
 
+  // --- Ruderal weeds (pokrzywy): scrappy growth in the unmowable corners ------
+  // Clumps along wall/fence barrier lines and just outside building footprint
+  // edges — the strips a mower never reaches. Crossed-card clumps (taller than
+  // grass), wind sway; green spring/summer → brown autumn → hidden under winter
+  // snow. Hedges are skipped (already leafy in fences.ts).
+  const MAX_WEEDS = 12000;
+  const weedSpots: Vec2[] = [];
+  const addWeedAt = (x: number, z: number): void => {
+    if (weedSpots.length >= MAX_WEEDS) return;
+    if (Math.abs(x) > half || Math.abs(z) > half) return;
+    if (onRoad(x, z) || inWater(x, z)) return;
+    weedSpots.push([x, z]);
+  };
+  for (const b of world.barriers ?? []) {
+    if (b.kind === "hedge") continue;
+    for (let i = 1; i < b.path.length; i++) {
+      const [ax, az] = b.path[i - 1];
+      const [bx, bz] = b.path[i];
+      const dx = bx - ax;
+      const dz = bz - az;
+      const len = Math.hypot(dx, dz);
+      if (len < 1e-3) continue;
+      const nx = dz / len; // unit perpendicular to the segment
+      const nz = -dx / len;
+      for (let d = 0; d < len; d += 1.4) {
+        if (rng() < 0.45) continue; // patchy, not a continuous strip
+        const t = d / len;
+        const side = rng() < 0.5 ? 1 : -1;
+        const off = 0.4 + rng() * 0.4;
+        addWeedAt(ax + dx * t + nx * off * side, az + dz * t + nz * off * side);
+      }
+    }
+  }
+  for (let bi = 0; bi < world.buildings.length; bi++) {
+    const fp = world.buildings[bi].footprint;
+    for (let i = 0; i < fp.length; i++) {
+      const [ax, az] = fp[i];
+      const [bx, bz] = fp[(i + 1) % fp.length];
+      const dx = bx - ax;
+      const dz = bz - az;
+      const len = Math.hypot(dx, dz);
+      if (len < 1e-3) continue;
+      let nx = dz / len;
+      let nz = -dx / len;
+      // Point the normal OUTWARD (away from the footprint interior).
+      const mx = (ax + bx) / 2;
+      const mz = (az + bz) / 2;
+      if (pointInPolygon(mx + nx * 0.5, mz + nz * 0.5, fp)) {
+        nx = -nx;
+        nz = -nz;
+      }
+      for (let d = 0.5; d < len; d += 2.2) {
+        if (rng() < 0.55) continue;
+        const t = d / len;
+        const off = 0.3 + rng() * 0.35;
+        addWeedAt(ax + dx * t + nx * off, az + dz * t + nz * off);
+      }
+    }
+  }
+  const weedMat = new THREE.MeshStandardMaterial({
+    map: weedTexture(),
+    alphaTest: 0.4,
+    side: THREE.DoubleSide,
+    color: 0x5d7a36,
+    roughness: 0.9,
+  });
+  addVegShader(weedMat, uniforms, 0.14, 0.9, false, false, false); // tall sway, no snow
+  let weedMesh: THREE.InstancedMesh | null = null;
+  if (weedSpots.length > 0) {
+    weedMesh = new THREE.InstancedMesh(grassGeometry(), weedMat, weedSpots.length);
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const yAxis = new THREE.Vector3(0, 1, 0);
+    const v = new THREE.Vector3();
+    const s = new THREE.Vector3();
+    const c = new THREE.Color();
+    weedSpots.forEach(([x, z], i) => {
+      q.setFromAxisAngle(yAxis, rng() * Math.PI);
+      const w = 0.4 + rng() * 0.3;
+      const h = 0.6 + rng() * 0.5;
+      m.compose(v.set(x, heightAt(x, z) - 0.02, z), q, s.set(w, h, w));
+      weedMesh!.setMatrixAt(i, m);
+      // Near-white jitter multiplied over weedMat.color (the season hue).
+      const bb = 0.85 + rng() * 0.2;
+      c.setRGB(bb, bb, bb);
+      weedMesh!.setColorAt(i, c);
+    });
+    group.add(weedMesh);
+  }
+
   // --- Seasonal drift: falling leaves (autumn) / drifting petals (spring) ----
   // Leaves don't fall out of an empty sky — each particle is shed from an actual
   // broadleaf canopy near the camera, falls in WORLD space, then rests on the
@@ -959,10 +1104,18 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
       for (const m of leafCanopyMeshes) m.visible = !bare;
       grassMat.color.copy(s.grassColor);
       if (grassMesh) grassMesh.visible = !s.grassHidden;
+      // Ruderal weeds: green spring/summer, brown autumn, gone under winter snow.
+      if (weedMesh) {
+        weedMesh.visible = s.name !== "winter";
+        weedMat.color.setHex(s.name === "autumn" ? 0x8a6f33 : 0x5d7a36);
+      }
       // Wildflowers only bloom in spring and summer.
       if (flowerMesh) flowerMesh.visible = s.name === "spring" || s.name === "summer";
       // Tree blossom only in spring.
       if (blossomMesh) blossomMesh.visible = s.name === "spring";
+      // Fruit ripens through summer and autumn; none in spring (blossom) or
+      // winter (bare). Bare-winter hiding of the crown leaves the fruit hidden too.
+      if (fruitMesh) fruitMesh.visible = s.name === "summer" || s.name === "autumn";
       // Drifting particles: autumn leaves (warm, larger, faster) / spring
       // petals (pink, smaller, slower); nothing in summer or winter.
       if (s.name === "autumn") {

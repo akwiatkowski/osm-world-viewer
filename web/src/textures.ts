@@ -391,6 +391,48 @@ export function grassBladeTexture(): THREE.Texture {
 }
 
 /**
+ * Ruderal weeds (nettles / tall ragged roadside growth) — a clump of upright
+ * serrated stems with angled leaves on a transparent background, alpha-tested,
+ * near-white green so a per-season material colour tints it green→brown. Taller
+ * and coarser than the grass blade.
+ */
+export function weedTexture(): THREE.Texture {
+  const size = 128;
+  const rng = makeRng(2718);
+  const [canvas, ctx] = makeCanvas(size);
+  ctx.clearRect(0, 0, size, size);
+  const baseX = size / 2;
+  for (let b = 0; b < 7; b++) {
+    const sx = baseX + (rng() - 0.5) * size * 0.7;
+    const topY = size * (0.05 + rng() * 0.2);
+    const g = 120 + rng() * 80;
+    ctx.strokeStyle = `rgb(${Math.round(g * 0.45)}, ${Math.round(g)}, ${Math.round(g * 0.42)})`;
+    ctx.lineWidth = 2 + rng() * 2;
+    // Upright wandering stem.
+    ctx.beginPath();
+    ctx.moveTo(sx, size);
+    ctx.quadraticCurveTo(sx + (rng() - 0.5) * 10, size * 0.5, sx + (rng() - 0.5) * 14, topY);
+    ctx.stroke();
+    // A few angled leaves along it.
+    const leaves = 3 + ((rng() * 3) | 0);
+    for (let l = 0; l < leaves; l++) {
+      const ly = topY + (size - topY) * (l / leaves) + rng() * 8;
+      const lx = sx + (rng() - 0.5) * 12;
+      const dir = rng() < 0.5 ? -1 : 1;
+      const ll = 6 + rng() * 10;
+      ctx.fillStyle = `rgba(${Math.round(g * 0.4)}, ${Math.round(g)}, ${Math.round(g * 0.4)}, 0.95)`;
+      ctx.beginPath();
+      ctx.ellipse(lx + dir * ll * 0.5, ly, ll, 2.5, dir * 0.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/**
  * Tree bark — vertical wandering furrows. The albedo carries the brown; the
  * matching normal map (built from the same height field via the ADR-5
  * central-difference pipeline) gives the trunk tactile relief up close. Tuned

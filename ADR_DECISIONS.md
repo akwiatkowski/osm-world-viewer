@@ -125,3 +125,21 @@
   at clear-noon zenith (white-on-bright-sky) — accepted. Looking straight into a
   low sun is intentionally dazzling (bloom + god rays). Sky.update() now takes
   an elapsed-time arg for drift.
+
+## ADR-11: default tile 1 km², vegetation caps scaled to area (2026-06-13)
+- **Context**: default tile was 600 m; Olek chose 1 km × 1 km for a meatier
+  world. Area grows ~2.8×, but the grass scatter fills a fixed-cap loop
+  south-to-north and stops at MAX_GRASS — at 600 m the ~62k candidates fit
+  under the 70k cap, but 1 km needs ~150k, so the cap clipped the north half
+  of the tile to bare ground.
+- **Decision**: size_meters → 1000 (config + example + extractor default);
+  raise the runtime caps (MAX_GRASS 70k→160k, MAX_TREES 4k→9k, MAX_FLOWERS
+  9k→24k) so the fill loops cover the whole tile at the same densities.
+- **Alternatives**: derive caps from tile area (more robust but the densities
+  are hand-tuned constants — KISS); keep caps and widen grass spacing (sparser
+  look); density falloff with distance (real feature, deferred).
+- **Consequences**: full coverage at unchanged density, ~2.8× more grass/tree
+  instances → the main GPU-load knobs. Headless Chrome can't measure real FPS;
+  M4 Pro perf is Olek's to confirm. Back-off knob documented in vegetation.ts
+  (lower MAX_GRASS or widen spacing). Camera far (5000) and FogExp2 (0.0015)
+  already handle the larger view — fog hides the far tile edge.

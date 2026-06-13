@@ -21,7 +21,7 @@ Coordinates in the output are local meters relative to the configured center:
 
 Usage:
     python extract_world.py                 # uses ../config.json
-    python extract_world.py --lat 52.48 --lon 17.21 --size 500 --name Foo
+    python extract_world.py --lat 52.48 --lon 17.21 --size 1000 --name Foo
 """
 
 import argparse
@@ -128,7 +128,7 @@ def load_config(argv=None):
         "name": args.name or config.get("name", "Unnamed"),
         "lat": lat,
         "lon": lon,
-        "size": args.size or config.get("size_meters", 500.0),
+        "size": args.size or config.get("size_meters", 1000.0),
         "output": Path(args.output) if args.output else OUTPUT_PATH,
     }
 

@@ -22,7 +22,7 @@ make dev                         # → http://localhost:5173
 Or extract any place ad hoc:
 
 ```sh
-cd tools && .venv/bin/python extract_world.py --lat 52.48 --lon 17.21 --size 600 --name "Somewhere"
+cd tools && .venv/bin/python extract_world.py --lat 52.48 --lon 17.21 --size 1000 --name "Somewhere"
 ```
 
 ## Controls

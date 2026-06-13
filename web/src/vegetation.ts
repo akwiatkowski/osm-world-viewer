@@ -10,9 +10,14 @@ import { distSqToSegment, makeRng, pointInPolygon, polygonBounds, scatterInPolyg
 import type { SeasonAppearance } from "./season";
 import { flowerTexture, foliageTexture, grassBladeTexture } from "./textures";
 
-const MAX_TREES = 4000;
-const MAX_GRASS = 70000;
-const MAX_FLOWERS = 9000;
+// Sized for the 1 km default tile (1 km² of mostly-open ground). Grass at
+// 2.4 m spacing yields ~150k candidates over a full tile, so MAX_GRASS must
+// clear that or the fill loop stops partway and leaves the north half bald.
+// These are the main GPU-load knobs — back them off (or widen grass spacing)
+// if a denser tile stutters on lower-end hardware.
+const MAX_TREES = 9000;
+const MAX_GRASS = 160000;
+const MAX_FLOWERS = 24000;
 
 /** Wildflower palette (Polish meadow): white daisy, yellow, poppy red, cornflower blue. */
 const FLOWER_COLORS = [0xffffff, 0xf6d743, 0xd94b3a, 0x6f8fd8];

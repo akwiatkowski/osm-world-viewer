@@ -61,6 +61,8 @@ interface VegUniforms {
  */
 const CANOPY_LOD_DIST = 110;
 const NEAR_DETAIL_DIST = 48;
+/** Distinct trunk/branch skeletons generated per leafy species (instanced). */
+const TRUNK_VARIANTS = 4;
 
 export interface VegetationResult {
   group: THREE.Group;
@@ -275,25 +277,53 @@ function leafyCanopyGeometry(
   return geo;
 }
 
-/** Deciduous: stubby trunk + a broad leafy crown. */
-function deciduousGeometry(rng: () => number): { trunk: THREE.BufferGeometry; canopy: THREE.BufferGeometry } {
+/** Deciduous: gnarled branching trunk variants + a broad leafy crown. */
+function deciduousGeometry(rng: () => number): { trunks: THREE.BufferGeometry[]; canopy: THREE.BufferGeometry } {
   const trunkH = 2.2;
-  const trunk = trunkWithBranches(rng, trunkH, 0.14, 0.22, 3);
+  const trunks = makeSkeletonVariants(rng, {
+    levels: 2,
+    trunkLength: 2.4,
+    trunkRadius: 0.2,
+    childCount: [3, 2],
+    lengthFalloff: 0.6,
+    radiusFalloff: 0.52,
+    childAngle: 0.85,
+    childStart: 0.45,
+    gnarliness: 0.12,
+    growth: 0.12,
+    segments: 5,
+    sectionLen: 0.5,
+    taper: 0.55,
+  }, TRUNK_VARIANTS);
   // 16 base crown cards + 16 near-only fill (drops beyond NEAR_DETAIL_DIST).
   const canopy = leafyCanopyGeometry(rng, 1.9, 1.5, 16, 1.2, trunkH, 16);
-  return { trunk, canopy };
+  return { trunks, canopy };
 }
 
-/** Birch: tall slender pale trunk + a small, sparse, lighter crown. */
-function birchGeometry(rng: () => number): { trunk: THREE.BufferGeometry; canopy: THREE.BufferGeometry } {
+/** Birch: tall slender upright trunk variants + a small, sparse crown. */
+function birchGeometry(rng: () => number): { trunks: THREE.BufferGeometry[]; canopy: THREE.BufferGeometry } {
   const trunkH = 3.2;
-  const trunk = trunkWithBranches(rng, trunkH, 0.08, 0.13, 2);
+  const trunks = makeSkeletonVariants(rng, {
+    levels: 2,
+    trunkLength: 3.2,
+    trunkRadius: 0.11,
+    childCount: [2, 2],
+    lengthFalloff: 0.55,
+    radiusFalloff: 0.5,
+    childAngle: 0.7,
+    childStart: 0.55,
+    gnarliness: 0.16, // whippier birch twigs
+    growth: 0.2, // strongly upright
+    segments: 5,
+    sectionLen: 0.55,
+    taper: 0.62,
+  }, TRUNK_VARIANTS);
   const canopy = leafyCanopyGeometry(rng, 1.25, 1.7, 11, 0.95, trunkH, 9);
-  return { trunk, canopy };
+  return { trunks, canopy };
 }
 
-/** Conifer: taller trunk + two stacked cones. */
-function coniferGeometry(): { trunk: THREE.BufferGeometry; canopy: THREE.BufferGeometry } {
+/** Conifer: a single straight tapered trunk (hidden under the cones/needles). */
+function coniferGeometry(): { trunks: THREE.BufferGeometry[]; canopy: THREE.BufferGeometry } {
   const trunkH = 1.6;
   const trunk = new THREE.CylinderGeometry(0.12, 0.18, trunkH, 6);
   trunk.translate(0, trunkH / 2, 0);
@@ -305,7 +335,7 @@ function coniferGeometry(): { trunk: THREE.BufferGeometry; canopy: THREE.BufferG
 
   // Manual merge (avoids importing BufferGeometryUtils for one call).
   const merged = mergeGeoms([lower, upper]);
-  return { trunk, canopy: merged };
+  return { trunks: [trunk], canopy: merged };
 }
 
 function mergeGeoms(geoms: THREE.BufferGeometry[]): THREE.BufferGeometry {
@@ -330,64 +360,156 @@ function mergeGeoms(geoms: THREE.BufferGeometry[]): THREE.BufferGeometry {
   return out;
 }
 
-/** Merge geometries keeping position, normal AND uv (trunks need bark UVs). */
-function mergeWithUV(geoms: THREE.BufferGeometry[]): THREE.BufferGeometry {
+/** Tunable shape of a recursive branch skeleton (see branchSkeleton). */
+interface SkeletonOpts {
+  /** How many child generations to spawn beyond the trunk (level 0). */
+  levels: number;
+  trunkLength: number;
+  trunkRadius: number;
+  /** Children spawned per level (index = parent level). */
+  childCount: number[];
+  /** Child length / radius as a fraction of the parent's. */
+  lengthFalloff: number;
+  radiusFalloff: number;
+  /** Tilt (rad) of a child away from its parent's axis. */
+  childAngle: number;
+  /** Fraction up the parent where children may start. */
+  childStart: number;
+  /** Random per-section twist; divided by radius so thin twigs curl more. */
+  gnarliness: number;
+  /** 0..1 nudge of each section back toward vertical (phototropism). */
+  growth: number;
+  /** Sides per tube ring. */
+  segments: number;
+  /** Distance (m) between rings along a branch. */
+  sectionLen: number;
+  /** Total radius reduction (0..1) from base to tip of a branch. */
+  taper: number;
+}
+
+/**
+ * Recursive gnarled branch skeleton (EZ-Tree-inspired). A queue of branches,
+ * each swept as a tapered tube of `segments`-sided rings: every section steps
+ * forward along the branch's local +Y, with the orientation perturbed by
+ * gnarliness (random twist, stronger on thin branches) and nudged back toward
+ * vertical by a small growth force. Child branches spawn from the upper part of
+ * their parent and recurse one level shorter + thinner. Output is one indexed
+ * geometry with position/normal/uv so the shared bark map/normal tiles over it.
+ */
+function branchSkeleton(rng: () => number, o: SkeletonOpts): THREE.BufferGeometry {
   const positions: number[] = [];
   const normals: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
-  for (const g of geoms) {
-    const ng = g.index ? g.toNonIndexed() : g;
-    const p = ng.getAttribute("position");
-    const nAttr = ng.getAttribute("normal");
-    const uvAttr = ng.getAttribute("uv");
-    const offset = positions.length / 3;
-    for (let i = 0; i < p.count; i++) {
-      positions.push(p.getX(i), p.getY(i), p.getZ(i));
-      normals.push(nAttr.getX(i), nAttr.getY(i), nAttr.getZ(i));
-      uvs.push(uvAttr.getX(i), uvAttr.getY(i));
-      indices.push(offset + i);
+  const UP = new THREE.Vector3(0, 1, 0);
+  interface Branch {
+    origin: THREE.Vector3;
+    orient: THREE.Quaternion;
+    radius: number;
+    length: number;
+    level: number;
+  }
+  const queue: Branch[] = [
+    { origin: new THREE.Vector3(0, 0, 0), orient: new THREE.Quaternion(), radius: o.trunkRadius, length: o.trunkLength, level: 0 },
+  ];
+  const dir = new THREE.Vector3();
+  const tan = new THREE.Vector3();
+  const bit = new THREE.Vector3();
+  const step = new THREE.Vector3();
+  const qPerturb = new THREE.Quaternion();
+  const ePerturb = new THREE.Euler();
+  const qGrow = new THREE.Quaternion();
+  const qIdent = new THREE.Quaternion();
+  const qRoll = new THREE.Quaternion();
+  const qTilt = new THREE.Quaternion();
+
+  while (queue.length > 0) {
+    const b = queue.shift()!;
+    const sections = Math.max(2, Math.round(b.length / o.sectionLen));
+    const pos = b.origin.clone();
+    const orient = b.orient.clone();
+    let cumLen = 0;
+    const secPos: THREE.Vector3[] = [];
+    const secOrient: THREE.Quaternion[] = [];
+    const secRadius: number[] = [];
+    let prevRing = -1;
+    for (let s = 0; s <= sections; s++) {
+      const r = Math.max(0.01, b.radius * (1 - o.taper * (s / sections)));
+      // Ring basis from the current orientation (local X/Z around local +Y).
+      tan.set(1, 0, 0).applyQuaternion(orient);
+      bit.set(0, 0, 1).applyQuaternion(orient);
+      const ring = positions.length / 3;
+      for (let j = 0; j < o.segments; j++) {
+        const a = (j / o.segments) * Math.PI * 2;
+        const cx = Math.cos(a);
+        const cz = Math.sin(a);
+        const nx = tan.x * cx + bit.x * cz;
+        const ny = tan.y * cx + bit.y * cz;
+        const nz = tan.z * cx + bit.z * cz;
+        positions.push(pos.x + nx * r, pos.y + ny * r, pos.z + nz * r);
+        normals.push(nx, ny, nz);
+        uvs.push(j / o.segments, cumLen * 0.7);
+      }
+      if (prevRing >= 0) {
+        for (let j = 0; j < o.segments; j++) {
+          const j1 = (j + 1) % o.segments;
+          indices.push(prevRing + j, ring + j, prevRing + j1);
+          indices.push(prevRing + j1, ring + j, ring + j1);
+        }
+      }
+      prevRing = ring;
+      secPos.push(pos.clone());
+      secOrient.push(orient.clone());
+      secRadius.push(r);
+      if (s < sections) {
+        // Gnarliness: random twist, amplified on thin branches.
+        const g = o.gnarliness / Math.max(0.05, r);
+        ePerturb.set((rng() - 0.5) * g, (rng() - 0.5) * g * 0.5, (rng() - 0.5) * g);
+        orient.multiply(qPerturb.setFromEuler(ePerturb));
+        // Growth force: nudge the section's heading back toward vertical.
+        if (o.growth > 0) {
+          dir.set(0, 1, 0).applyQuaternion(orient);
+          qGrow.setFromUnitVectors(dir, UP).slerp(qIdent, 1 - o.growth);
+          orient.premultiply(qGrow);
+        }
+        const segLen = b.length / sections;
+        dir.set(0, 1, 0).applyQuaternion(orient);
+        pos.add(step.copy(dir).multiplyScalar(segLen));
+        cumLen += segLen;
+      }
+    }
+    if (b.level < o.levels) {
+      const cc = o.childCount[b.level] ?? 0;
+      const first = Math.floor(o.childStart * sections);
+      for (let c = 0; c < cc; c++) {
+        const si = Math.min(sections, first + Math.floor(rng() * Math.max(1, sections - first)));
+        // Roll around the branch axis (radial spread) then tilt away from it.
+        qRoll.setFromAxisAngle(UP, rng() * Math.PI * 2);
+        qTilt.setFromEuler(ePerturb.set(o.childAngle * (0.7 + rng() * 0.6), 0, 0));
+        const childOrient = secOrient[si].clone().multiply(qRoll).multiply(qTilt);
+        queue.push({
+          origin: secPos[si].clone(),
+          orient: childOrient,
+          radius: secRadius[si] * o.radiusFalloff,
+          length: b.length * o.lengthFalloff * (0.8 + rng() * 0.4),
+          level: b.level + 1,
+        });
+      }
     }
   }
-  const out = new THREE.BufferGeometry();
-  out.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
-  out.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
-  out.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
-  out.setIndex(indices);
-  return out;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  return geo;
 }
 
-/**
- * A trunk cylinder plus a few forking branches angled up-and-out near the top.
- * Branches give the trunk structure under the crown and ARE the tree in winter
- * when the deciduous leaf canopy is hidden (#8). Each branch is a thin tapered
- * cylinder leaned off vertical and spun to a random azimuth, attached partway
- * up the trunk. UV-preserved so the bark map/normal tiles across all of it.
- */
-function trunkWithBranches(
-  rng: () => number,
-  trunkH: number,
-  rTop: number,
-  rBot: number,
-  branchCount: number,
-): THREE.BufferGeometry {
-  const parts: THREE.BufferGeometry[] = [];
-  const trunk = new THREE.CylinderGeometry(rTop, rBot, trunkH, 6);
-  trunk.translate(0, trunkH / 2, 0);
-  parts.push(trunk);
-  for (let b = 0; b < branchCount; b++) {
-    const len = trunkH * (0.35 + rng() * 0.35);
-    const br = rTop * (0.45 + rng() * 0.35);
-    const branch = new THREE.CylinderGeometry(br * 0.4, br, len, 5);
-    branch.translate(0, len / 2, 0); // base at origin, grows +Y
-    // Lean off vertical (~34°–63°), then spin to a random compass bearing.
-    const lean = 0.6 + rng() * 0.5;
-    branch.applyMatrix4(new THREE.Matrix4().makeRotationZ(lean));
-    branch.applyMatrix4(new THREE.Matrix4().makeRotationY(rng() * Math.PI * 2));
-    branch.translate(0, trunkH * (0.6 + rng() * 0.28), 0); // attach up the trunk
-    parts.push(branch);
-  }
-  return mergeWithUV(parts);
+/** A small library of distinct skeletons from one shape — instanced for variety. */
+function makeSkeletonVariants(rng: () => number, o: SkeletonOpts, count: number): THREE.BufferGeometry[] {
+  const out: THREE.BufferGeometry[] = [];
+  for (let i = 0; i < count; i++) out.push(branchSkeleton(rng, o));
+  return out;
 }
 
 /** Two crossed quads, base at y=0, top at y=1 (scaled per instance). */
@@ -655,7 +777,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
 
   const placeTrees = (
     kind: TreeKind,
-    geo: { trunk: THREE.BufferGeometry; canopy: THREE.BufferGeometry },
+    geo: { trunks: THREE.BufferGeometry[]; canopy: THREE.BufferGeometry },
     canopyMat: THREE.MeshStandardMaterial,
     trunkMat: THREE.MeshStandardMaterial,
     treeH: number,
@@ -664,11 +786,13 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   ): void => {
     const spots = treeSpots.filter((t) => t.kind === kind);
     if (spots.length === 0) return;
-    const trunkMesh = new THREE.InstancedMesh(geo.trunk, trunkMat, spots.length);
-    const canopyMesh = new THREE.InstancedMesh(geo.canopy, canopyMat, spots.length);
+    const n = spots.length;
+    const variants = geo.trunks;
+    const vCount = variants.length;
+    const canopyMesh = new THREE.InstancedMesh(geo.canopy, canopyMat, n);
     // Optional second canopy layer sharing the trunk's transforms — used for
     // the conifer needle-card foliage layered over the solid cone.
-    const overlayMesh = overlay ? new THREE.InstancedMesh(overlay.geo, overlay.mat, spots.length) : null;
+    const overlayMesh = overlay ? new THREE.InstancedMesh(overlay.geo, overlay.mat, n) : null;
     const m = new THREE.Matrix4();
     const q = new THREE.Quaternion();
     const yAxis = new THREE.Vector3(0, 1, 0);
@@ -676,15 +800,20 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     const s = new THREE.Vector3();
     const c = new THREE.Color();
     const ac = new THREE.Color();
+    // Per-instance matrices kept so the per-variant trunk meshes can index them;
+    // each tree is randomly assigned one of the trunk skeleton variants.
+    const mats: THREE.Matrix4[] = [];
+    const variantOf = new Uint8Array(n);
     // Per-instance autumn target colour (leaf canopies only — conifers stay green).
-    const autumnCol = leafCanopy ? new Float32Array(spots.length * 3) : null;
+    const autumnCol = leafCanopy ? new Float32Array(n * 3) : null;
     spots.forEach((t, i) => {
       // ~12% saplings, the rest a broad mature size spread.
       const scale = rng() < 0.12 ? 0.45 + rng() * 0.2 : 0.8 + rng() * 0.6;
       const y = heightAt(t.x, t.z) - 0.1;
       q.setFromAxisAngle(yAxis, rng() * Math.PI * 2);
       m.compose(v.set(t.x, y, t.z), q, s.set(scale, scale * (0.9 + rng() * 0.25), scale));
-      trunkMesh.setMatrixAt(i, m);
+      mats.push(m.clone());
+      variantOf[i] = (rng() * vCount) | 0;
       canopyMesh.setMatrixAt(i, m);
       if (overlayMesh) overlayMesh.setMatrixAt(i, m);
       // Near-white jitter: brightness varies tree to tree, with a faint
@@ -703,19 +832,28 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     if (autumnCol) {
       canopyMesh.geometry.setAttribute("aAutumnColor", new THREE.InstancedBufferAttribute(autumnCol, 3));
     }
-    trunkMesh.castShadow = true;
     canopyMesh.castShadow = true;
     canopyMesh.receiveShadow = true;
     if (leafCanopy) {
       canopyMesh.customDepthMaterial = leafDepthMat;
       leafCanopyMeshes.push(canopyMesh);
     }
-    group.add(trunkMesh, canopyMesh);
+    group.add(canopyMesh);
     if (overlayMesh) {
       overlayMesh.castShadow = true;
       overlayMesh.receiveShadow = true;
       overlayMesh.customDepthMaterial = overlay!.depthMat;
       group.add(overlayMesh);
+    }
+    // One InstancedMesh per trunk skeleton variant (each over its subset).
+    for (let vi = 0; vi < vCount; vi++) {
+      const idxs: number[] = [];
+      for (let i = 0; i < n; i++) if (variantOf[i] === vi) idxs.push(i);
+      if (idxs.length === 0) continue;
+      const trunkMesh = new THREE.InstancedMesh(variants[vi], trunkMat, idxs.length);
+      idxs.forEach((idx, j) => trunkMesh.setMatrixAt(j, mats[idx]));
+      trunkMesh.castShadow = true;
+      group.add(trunkMesh);
     }
   };
 

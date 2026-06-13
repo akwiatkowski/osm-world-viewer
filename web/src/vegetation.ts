@@ -8,7 +8,7 @@ import * as THREE from "three";
 import type { Vec2, WorldData } from "./types";
 import { distSqToSegment, makeRng, pointInPolygon, polygonBounds, scatterInPolygon } from "./geometry";
 import type { SeasonAppearance } from "./season";
-import { blossomTexture, flowerTexture, foliageTexture, grassBladeTexture } from "./textures";
+import { blossomTexture, flowerTexture, foliageTexture, grassBladeTexture, particleTexture } from "./textures";
 
 // Sized for the 1 km default tile (1 km² of mostly-open ground). Grass at
 // 2.4 m spacing yields ~150k candidates over a full tile, so MAX_GRASS must
@@ -681,12 +681,67 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     group.add(flowerMesh);
   }
 
+  // --- Seasonal drift: falling leaves (autumn) / drifting petals (spring) ----
+  // A light point cloud in a box that follows the camera (same world-fixed
+  // wrap trick as the weather particles), drifting on the shared wind. Season
+  // sets the colour/size and toggles it; summer & winter show nothing.
+  const DRIFT_COUNT = 360;
+  const DRIFT_BOX = 26;
+  const driftPos = new Float32Array(DRIFT_COUNT * 3);
+  const driftPhase = new Float32Array(DRIFT_COUNT);
+  for (let i = 0; i < DRIFT_COUNT; i++) {
+    driftPos[i * 3] = (rng() * 2 - 1) * DRIFT_BOX;
+    driftPos[i * 3 + 1] = rng() * DRIFT_BOX;
+    driftPos[i * 3 + 2] = (rng() * 2 - 1) * DRIFT_BOX;
+    driftPhase[i] = rng() * Math.PI * 2;
+  }
+  const driftGeo = new THREE.BufferGeometry();
+  driftGeo.setAttribute("position", new THREE.BufferAttribute(driftPos, 3));
+  const driftMat = new THREE.PointsMaterial({
+    map: particleTexture(),
+    size: 0.5,
+    transparent: true,
+    opacity: 0.9,
+    depthWrite: false,
+    color: 0xb0791f,
+  });
+  const driftMesh = new THREE.Points(driftGeo, driftMat);
+  driftMesh.frustumCulled = false;
+  driftMesh.visible = false;
+  group.add(driftMesh);
+  let driftMode: "off" | "autumn" | "spring" = "off";
+  let driftFall = 0;
+  const driftLastCam = new THREE.Vector3(NaN, NaN, NaN);
+  let driftLastTime = 0;
+  const driftWrap = (v: number): number => {
+    const span = 2 * DRIFT_BOX;
+    return ((((v + DRIFT_BOX) % span) + span) % span) - DRIFT_BOX;
+  };
+
   return {
     group,
     treeColliders,
     update(time: number, camPos: THREE.Vector3) {
       uniforms.uTime.value = time;
       uniforms.uCamPos.value.copy(camPos);
+
+      if (driftMode !== "off") {
+        const dt = Math.min(0.1, time - driftLastTime);
+        const dxCam = Number.isNaN(driftLastCam.x) ? 0 : camPos.x - driftLastCam.x;
+        const dzCam = Number.isNaN(driftLastCam.z) ? 0 : camPos.z - driftLastCam.z;
+        driftLastCam.copy(camPos);
+        const wd = uniforms.uWindDir.value;
+        const ws = uniforms.uWindStrength.value;
+        for (let i = 0; i < DRIFT_COUNT; i++) {
+          driftPos[i * 3 + 1] -= (driftFall + Math.sin(driftPhase[i]) * 0.15) * dt;
+          driftPos[i * 3] = driftWrap(driftPos[i * 3] - dxCam + (Math.sin(time * 0.7 + driftPhase[i]) * 0.5 + wd.x * ws * 1.6) * dt);
+          driftPos[i * 3 + 2] = driftWrap(driftPos[i * 3 + 2] - dzCam + (Math.cos(time * 0.6 + driftPhase[i] * 1.3) * 0.5 + wd.y * ws * 1.6) * dt);
+          if (driftPos[i * 3 + 1] < -3) driftPos[i * 3 + 1] += DRIFT_BOX + 3;
+        }
+        driftMesh.position.set(camPos.x, camPos.y, camPos.z);
+        driftGeo.getAttribute("position").needsUpdate = true;
+      }
+      driftLastTime = time;
     },
     setSun(dirView: THREE.Vector3, color: THREE.Color, strength: number) {
       uniforms.uSunDirView.value.copy(dirView);
@@ -711,6 +766,24 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
       if (flowerMesh) flowerMesh.visible = s.name === "spring" || s.name === "summer";
       // Tree blossom only in spring.
       if (blossomMesh) blossomMesh.visible = s.name === "spring";
+      // Drifting particles: autumn leaves (warm, larger, faster) / spring
+      // petals (pink, smaller, slower); nothing in summer or winter.
+      if (s.name === "autumn") {
+        driftMode = "autumn";
+        driftFall = 1.1;
+        driftMat.color.setHex(0xb0791f);
+        driftMat.size = 0.55;
+        driftMesh.visible = true;
+      } else if (s.name === "spring") {
+        driftMode = "spring";
+        driftFall = 0.55;
+        driftMat.color.setHex(0xf2c4d4);
+        driftMat.size = 0.38;
+        driftMesh.visible = true;
+      } else {
+        driftMode = "off";
+        driftMesh.visible = false;
+      }
       // Fallen leaves only litter the ground in autumn.
       if (litterMesh) litterMesh.visible = s.name === "autumn";
     },

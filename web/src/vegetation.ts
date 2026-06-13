@@ -18,6 +18,7 @@ import { flowerTexture, foliageTexture, grassBladeTexture } from "./textures";
 const MAX_TREES = 9000;
 const MAX_GRASS = 160000;
 const MAX_FLOWERS = 24000;
+const MAX_LEAVES = 24000;
 
 /** Wildflower palette (Polish meadow): white daisy, yellow, poppy red, cornflower blue. */
 const FLOWER_COLORS = [0xffffff, 0xf6d743, 0xd94b3a, 0x6f8fd8];
@@ -417,6 +418,50 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   placeTrees("conifer", conif, needleMat, barkMat, 6.2, false);
   placeTrees("birch", birch, leafMat, birchBarkMat, 6.5, true);
 
+  // --- Fallen leaves: ground litter under broadleaf trees, autumn only -------
+  // Flat foliage cards laid on the terrain around each deciduous/birch trunk
+  // (conifers don't shed broadleaf). Shown only in autumn via setSeason — the
+  // litter on the ground, complementing any falling-leaf particles in the air.
+  const LITTER_COLORS = [0x9c5a22, 0xb0791f, 0x86421a, 0xc28a2a, 0x6e4b1c];
+  const litterSpots: { x: number; z: number; color: number; size: number }[] = [];
+  for (const t of treeSpots) {
+    if (t.kind === "conifer") continue;
+    const patches = 2 + ((rng() * 3) | 0); // 2–4 patches per tree
+    for (let k = 0; k < patches && litterSpots.length < MAX_LEAVES; k++) {
+      const ang = rng() * Math.PI * 2;
+      const rad = 0.6 + rng() * 2.2; // scattered under the canopy spread
+      litterSpots.push({
+        x: t.x + Math.cos(ang) * rad,
+        z: t.z + Math.sin(ang) * rad,
+        color: LITTER_COLORS[(rng() * LITTER_COLORS.length) | 0],
+        size: 0.5 + rng() * 0.5,
+      });
+    }
+  }
+  let litterMesh: THREE.InstancedMesh | null = null;
+  if (litterSpots.length > 0) {
+    const litterGeo = new THREE.PlaneGeometry(1, 1);
+    litterGeo.rotateX(-Math.PI / 2); // lie flat, normal up
+    const litterMat = new THREE.MeshStandardMaterial({ map: foliageMap, alphaTest: 0.4, side: THREE.DoubleSide, roughness: 1.0 });
+    litterMesh = new THREE.InstancedMesh(litterGeo, litterMat, litterSpots.length);
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const yAxis = new THREE.Vector3(0, 1, 0);
+    const v = new THREE.Vector3();
+    const s = new THREE.Vector3();
+    const c = new THREE.Color();
+    litterSpots.forEach((p, i) => {
+      q.setFromAxisAngle(yAxis, rng() * Math.PI * 2);
+      m.compose(v.set(p.x, heightAt(p.x, p.z) + 0.03, p.z), q, s.set(p.size, 1, p.size));
+      litterMesh!.setMatrixAt(i, m);
+      c.set(p.color);
+      litterMesh!.setColorAt(i, c);
+    });
+    litterMesh.receiveShadow = true;
+    litterMesh.visible = false; // setSeason reveals it in autumn
+    group.add(litterMesh);
+  }
+
   // --- Grass tufts -------------------------------------------------------------
   const grassMat = new THREE.MeshStandardMaterial({
     map: grassBladeTexture(),
@@ -526,6 +571,8 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
       if (grassMesh) grassMesh.visible = !s.grassHidden;
       // Wildflowers only bloom in spring and summer.
       if (flowerMesh) flowerMesh.visible = s.name === "spring" || s.name === "summer";
+      // Fallen leaves only litter the ground in autumn.
+      if (litterMesh) litterMesh.visible = s.name === "autumn";
     },
   };
 }

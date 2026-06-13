@@ -45,6 +45,21 @@ export interface WaterwayData {
   width: number;
 }
 
+/** barrier=fence/wall/hedge line — drives the vertical strips in fences.ts. */
+export interface BarrierData {
+  path: Vec2[];
+  kind: "wall" | "fence" | "hedge";
+  /** Meters, from OSM `height` or a per-kind default. */
+  height: number;
+}
+
+/** power=line/minor_line — poles + catenary wires in power.ts. */
+export interface PowerLineData {
+  path: Vec2[];
+  /** true = minor_line (local distribution, wood poles); false = line. */
+  minor: boolean;
+}
+
 /** Coarse wide-area heightfield ringing the tile — the distant backdrop. */
 export interface BackdropData {
   cols: number;
@@ -74,6 +89,10 @@ export interface WorldData {
   waterways: WaterwayData[];
   trees: Vec2[];
   lamps: Vec2[];
+  /** barrier=fence/wall/hedge lines (older worlds omit it). */
+  barriers?: BarrierData[];
+  /** power=line/minor_line overhead lines (older worlds omit it). */
+  powerLines?: PowerLineData[];
   /** Optional coarse distant terrain (older worlds omit it). */
   backdrop?: BackdropData;
 }

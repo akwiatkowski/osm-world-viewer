@@ -104,6 +104,21 @@ GRASS_TAGS = {
 # Farmland gets its own tint (plowed-field brown/yellow mix).
 FARMLAND_TAGS = {("landuse", "farmland"), ("landuse", "orchard"), ("landuse", "vineyard")}
 
+# barrier=* values we render as line barriers, and a default height (m) each.
+# Polish property boundaries: masonry walls (mur) ~1.8 m, fences (płot) ~1.5 m,
+# clipped hedges (żywopłot) ~1.2 m. OSM `height` tag overrides when present.
+BARRIER_KINDS = {
+    "wall": ("wall", 1.8),
+    "city_wall": ("wall", 3.0),
+    "fence": ("fence", 1.5),
+    "hedge": ("hedge", 1.2),
+}
+
+# power=* line ways we render (overhead cables on poles). Lattice transmission
+# pylons (power=line at high voltage) are coarse for a village tile, so both
+# distribution classes use simple poles; `minor` picks pole height/material.
+POWER_LINE_VALUES = {"line", "minor_line"}
+
 
 # ---------------------------------------------------------------------------
 # Config / CLI
@@ -253,6 +268,11 @@ def area_kind(tags):
     return None
 
 
+def barrier_kind(tags):
+    """Classify a barrier=* way into (kind, default_height) or None to skip."""
+    return BARRIER_KINDS.get(tags.get("barrier", ""))
+
+
 def slippy_tile(lat, lon, zoom):
     """(lat, lon) -> slippy-map tile indices (x, y) at the given zoom."""
     n = 2 ** zoom
@@ -316,6 +336,8 @@ class WorldHandler(osmium.SimpleHandler):
         self.waterways = []
         self.trees = []        # individual natural=tree nodes
         self.lamps = []        # highway=street_lamp nodes
+        self.barriers = []     # barrier=fence/wall/hedge ways
+        self.power_lines = []  # power=line/minor_line ways
 
     def node(self, n):
         tags = dict(n.tags)
@@ -342,6 +364,12 @@ class WorldHandler(osmium.SimpleHandler):
         if tags.get("waterway") in ("river", "stream", "canal", "ditch", "drain"):
             self.waterways.append({"coords": coords, "tags": tags})
             return
+        if barrier_kind(tags):
+            self.barriers.append({"coords": coords, "tags": tags})
+            return
+        if tags.get("power") in POWER_LINE_VALUES:
+            self.power_lines.append({"coords": coords, "tags": tags})
+            return
         kind = area_kind(tags)
         if kind and len(coords) >= 3:
             self.areas[kind].append({"coords": coords, "tags": tags})
@@ -356,6 +384,7 @@ def parse_osm():
           f"  farmland: {len(handler.areas['farmland'])}  water: {len(handler.areas['water'])}"
           f"  wetland: {len(handler.areas['wetland'])}")
     print(f"  waterways: {len(handler.waterways)}  trees: {len(handler.trees)}  lamps: {len(handler.lamps)}")
+    print(f"  barriers: {len(handler.barriers)}  power lines: {len(handler.power_lines)}")
     return handler
 
 
@@ -504,6 +533,21 @@ def build_world(cfg, osm, heights, cols, rows, center_elev, backdrop=None):
                  (8.0 if w["tags"].get("waterway") == "river" else 2.0),
     } for w in osm.waterways]
 
+    barriers = []
+    for bar in osm.barriers:
+        kind, default_h = barrier_kind(bar["tags"])
+        barriers.append({
+            "path": to_local_path(bar["coords"], lat, lon),
+            "kind": kind,
+            "height": round(parse_height_m(bar["tags"].get("height")) or default_h, 2),
+        })
+
+    power_lines = [{
+        "path": to_local_path(p["coords"], lat, lon),
+        # minor_line = local distribution (wood poles); line = bigger concrete.
+        "minor": p["tags"].get("power") == "minor_line",
+    } for p in osm.power_lines]
+
     world = {
         "name": cfg["name"],
         "lat": lat,
@@ -525,6 +569,8 @@ def build_world(cfg, osm, heights, cols, rows, center_elev, backdrop=None):
         "water": rings("water"),
         "wetlands": rings("wetland"),
         "waterways": waterways,
+        "barriers": barriers,
+        "powerLines": power_lines,
         "trees": [[round(x, 2), round(z, 2)] for x, z in
                   (latlon_to_local(la, lo, lat, lon) for la, lo in osm.trees)],
         "lamps": [[round(x, 2), round(z, 2)] for x, z in

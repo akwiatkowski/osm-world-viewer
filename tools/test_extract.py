@@ -10,6 +10,7 @@ from extract_world import (
     BACKDROP_HALF_M,
     BACKDROP_RESOLUTION,
     area_kind,
+    barrier_kind,
     build_world,
     building_height,
     building_kind,
@@ -24,6 +25,7 @@ def _empty_osm():
     """Minimal OSM stand-in: every collection empty (build_world iterates them)."""
     return SimpleNamespace(
         buildings=[], roads=[], waterways=[], trees=[], lamps=[],
+        barriers=[], power_lines=[],
         areas={"forest": [], "grass": [], "farmland": [], "water": [], "wetland": []},
     )
 
@@ -138,6 +140,53 @@ class TestClassification:
         assert road_surface({"highway": "residential", "surface": "gravel"}) == "gravel"
         assert road_surface({"highway": "residential"}) == "asphalt"
         assert road_surface({"highway": "primary", "surface": "asphalt"}) == "asphalt"
+
+    @pytest.mark.parametrize(
+        "tags,expected",
+        [
+            ({"barrier": "wall"}, ("wall", 1.8)),
+            ({"barrier": "city_wall"}, ("wall", 3.0)),
+            ({"barrier": "fence"}, ("fence", 1.5)),
+            ({"barrier": "hedge"}, ("hedge", 1.2)),
+            ({"barrier": "gate"}, None),  # not rendered as a line barrier
+            ({"highway": "residential"}, None),
+        ],
+    )
+    def test_barrier_kind(self, tags, expected):
+        assert barrier_kind(tags) == expected
+
+
+class TestBarriersAndPower:
+    CFG = {"name": "T", "lat": 52.0, "lon": 17.0, "size": 1000.0}
+
+    def test_barrier_height_tag_overrides_default(self):
+        osm = _empty_osm()
+        osm.barriers = [
+            {"coords": [(52.0, 17.0), (52.0, 17.001)], "tags": {"barrier": "fence", "height": "2.2"}},
+            {"coords": [(52.0, 17.0), (52.0, 17.001)], "tags": {"barrier": "hedge"}},
+        ]
+        world = build_world(self.CFG, osm, np.zeros((2, 2)), 2, 2, 0.0)
+        assert len(world["barriers"]) == 2
+        fence, hedge = world["barriers"]
+        assert fence["kind"] == "fence"
+        assert fence["height"] == 2.2  # OSM height tag wins
+        assert hedge["kind"] == "hedge"
+        assert hedge["height"] == 1.2  # default for hedge
+        assert len(fence["path"]) == 2
+
+    def test_power_line_minor_flag(self):
+        osm = _empty_osm()
+        osm.power_lines = [
+            {"coords": [(52.0, 17.0), (52.0, 17.001)], "tags": {"power": "minor_line"}},
+            {"coords": [(52.0, 17.0), (52.0, 17.001)], "tags": {"power": "line"}},
+        ]
+        world = build_world(self.CFG, osm, np.zeros((2, 2)), 2, 2, 0.0)
+        assert [p["minor"] for p in world["powerLines"]] == [True, False]
+
+    def test_collections_default_empty(self):
+        world = build_world(self.CFG, _empty_osm(), np.zeros((2, 2)), 2, 2, 0.0)
+        assert world["barriers"] == []
+        assert world["powerLines"] == []
 
 
 class TestBackdrop:

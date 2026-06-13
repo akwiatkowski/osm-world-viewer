@@ -156,6 +156,62 @@ class GeoBuilder {
   }
 }
 
+interface PlaqueSlot {
+  x: number;
+  y: number;
+  z: number;
+  /** Outward facade normal (XZ). */
+  nx: number;
+  nz: number;
+  /** House number string (e.g. "12", "12A"). */
+  nbr: string;
+}
+
+/**
+ * Pack every distinct house number into one canvas atlas (a grid of blue
+ * enamel plaques) and return the texture + each number's cell. All plaques
+ * then share one material → a single draw call for the whole town. Numbers
+ * beyond the 16×16 cell ceiling get no cell (their plaque is skipped).
+ */
+function buildPlaqueAtlas(numbers: string[]): { texture: THREE.Texture; cell: Map<string, [number, number]>; grid: number } {
+  const unique = [...new Set(numbers)];
+  const grid = Math.min(16, Math.max(1, Math.ceil(Math.sqrt(unique.length))));
+  const cellPx = 128;
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = grid * cellPx;
+  const ctx = canvas.getContext("2d")!;
+  const cell = new Map<string, [number, number]>();
+  unique.forEach((nbr, i) => {
+    if (i >= grid * grid) return; // overflow ceiling — skip extras
+    const col = i % grid;
+    const row = Math.floor(i / grid);
+    const x0 = col * cellPx;
+    const y0 = row * cellPx;
+    const m = 12; // margin inside the cell
+    // Cobalt enamel plaque with a thin white border.
+    ctx.fillStyle = "#16387f";
+    ctx.fillRect(x0 + m, y0 + m, cellPx - 2 * m, cellPx - 2 * m);
+    ctx.strokeStyle = "#f0f4ff";
+    ctx.lineWidth = 4;
+    ctx.strokeRect(x0 + m + 3, y0 + m + 3, cellPx - 2 * m - 6, cellPx - 2 * m - 6);
+    // White number, shrunk to fit long strings like "12A".
+    ctx.fillStyle = "#f6f9ff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    let font = 62;
+    do {
+      ctx.font = `bold ${font}px sans-serif`;
+      font -= 4;
+    } while (ctx.measureText(nbr).width > cellPx - 2 * m - 18 && font > 16);
+    ctx.fillText(nbr, x0 + cellPx / 2, y0 + cellPx / 2 + 2);
+    cell.set(nbr, [col, row]);
+  });
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
+  return { texture: tex, cell, grid };
+}
+
 interface WindowSlot {
   x: number;
   y: number;
@@ -255,6 +311,7 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
 
   const windows: WindowSlot[] = [];
   const doors: DoorSlot[] = [];
+  const plaques: PlaqueSlot[] = [];
 
   const white = new THREE.Color(1, 1, 1);
   const tint = new THREE.Color();
@@ -405,6 +462,20 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
         scaleY: doorH / 2.1,
         color: new THREE.Color(doorColors[Math.floor(rng() * doorColors.length)]),
       });
+
+      // House-number plaque beside the door (only when OSM gives us a number).
+      if (b.housenumber) {
+        const tx = dx / len;
+        const tz = dz / len;
+        plaques.push({
+          x: px + tx * 0.6 + nx * 0.04,
+          y: ground + 1.55,
+          z: pz + tz * 0.6 + nz * 0.04,
+          nx,
+          nz,
+          nbr: b.housenumber,
+        });
+      }
     }
 
     // --- Roof ---------------------------------------------------------------
@@ -672,6 +743,47 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
     trimMesh.castShadow = true;
     trimMesh.receiveShadow = true;
     group.add(trimMesh);
+  }
+
+  // House-number plaques: one atlas + one merged mesh (1 draw call total).
+  if (plaques.length > 0) {
+    const atlas = buildPlaqueAtlas(plaques.map((p) => p.nbr));
+    const g = atlas.grid;
+    const plaqueBuilder = new GeoBuilder();
+    const hw = 0.12; // plaque half-width / half-height (meters)
+    const hh = 0.09;
+    const nrm = new THREE.Vector3();
+    for (const p of plaques) {
+      const c = atlas.cell.get(p.nbr);
+      if (!c) continue; // overflowed the atlas
+      const [col, row] = c;
+      const u0 = col / g;
+      const u1 = (col + 1) / g;
+      // CanvasTexture flips Y: canvas top row maps to the high v.
+      const vTop = 1 - row / g;
+      const vBot = 1 - (row + 1) / g;
+      // Facade tangent pointing to an outside viewer's right (text reads L→R).
+      const tx = -p.nz;
+      const tz = p.nx;
+      nrm.set(p.nx, 0, p.nz);
+      plaqueBuilder.quad(
+        [p.x - tx * hw, p.y - hh, p.z - tz * hw, u0, vBot],
+        [p.x + tx * hw, p.y - hh, p.z + tz * hw, u1, vBot],
+        [p.x + tx * hw, p.y + hh, p.z + tz * hw, u1, vTop],
+        [p.x - tx * hw, p.y + hh, p.z - tz * hw, u0, vTop],
+        nrm,
+        white,
+      );
+    }
+    const plaqueGeo = plaqueBuilder.toGeometry();
+    if (plaqueGeo) {
+      const plaqueMesh = new THREE.Mesh(
+        plaqueGeo,
+        new THREE.MeshStandardMaterial({ map: atlas.texture, roughness: 0.35, metalness: 0, side: THREE.DoubleSide }),
+      );
+      plaqueMesh.castShadow = false;
+      group.add(plaqueMesh);
+    }
   }
 
   // --- Window + door instances ----------------------------------------------

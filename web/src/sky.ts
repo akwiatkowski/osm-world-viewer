@@ -93,16 +93,18 @@ export class DayNight {
 
     this.sun = new THREE.DirectionalLight(0xfff3e0, 3);
     this.sun.castShadow = true;
-    this.sun.shadow.mapSize.set(2048, 2048);
+    // 4096² over a 90 m half-extent box ≈ 2.2 cm/texel — crisp local shadows.
+    // A player-following box beats one blurry map stretched over the 1 km tile;
+    // true multi-cascade was assessed as too invasive for this scene's custom
+    // shaders + day/night sun (distant shadows are fog-hidden anyway).
+    this.sun.shadow.mapSize.set(4096, 4096);
     this.sun.shadow.bias = -0.0004;
     this.sun.shadow.normalBias = 0.5;
     const cam = this.sun.shadow.camera;
-    // 70 m half-extent box follows the player — crisp local shadows beat
-    // one blurry map stretched over the whole 600 m tile.
-    cam.left = -70;
-    cam.right = 70;
-    cam.top = 70;
-    cam.bottom = -70;
+    cam.left = -90;
+    cam.right = 90;
+    cam.top = 90;
+    cam.bottom = -90;
     cam.near = 1;
     cam.far = 400;
     scene.add(this.sun, this.sun.target);

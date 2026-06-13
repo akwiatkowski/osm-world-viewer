@@ -140,6 +140,11 @@ export class ControlPanel {
     return this.open;
   }
 
+  /** The slot the minimap canvas renders into (folded into the panel). */
+  minimapContainer(): HTMLElement {
+    return this.root.querySelector("#c-minimap") as HTMLElement;
+  }
+
   toggle(): void {
     this.setOpen(!this.open);
   }
@@ -284,6 +289,7 @@ export class ControlPanel {
         <div class="sub">season: <span class="v-season">summer</span></div>
         <div class="v-sun sun"></div>
       </div>
+      <div class="map" id="c-minimap"></div>
 
       <div class="grp">Time</div>
       <label>Date <input type="date" id="c-date" value="2025-06-21"></label>
@@ -340,6 +346,7 @@ export class ControlPanel {
       #panel .v-clock { font-size: 22px; font-weight: 700; }
       #panel .v-fps { font-size: 11px; opacity: 0.7; }
       #panel .sub { font-size: 11px; opacity: 0.75; margin: 2px 0 6px; }
+      #panel .map { margin: 10px 0 4px; }
       #panel .sun { display: flex; flex-direction: column; gap: 1px; font-size: 11px; }
       #panel .su-row { display: flex; justify-content: space-between; opacity: 0.85; }
       #panel .grp { margin: 12px 0 4px; font-size: 10px; letter-spacing: 0.08em;

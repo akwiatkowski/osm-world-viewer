@@ -113,8 +113,7 @@ async function init(): Promise<void> {
 
   // --- Post + HUD ---------------------------------------------------------------
   const { composer, setLook, setAO, setBloom, setGodRays } = createComposer(renderer, scene, camera, dayNight.sunMesh);
-  const hud = new Hud(world.name);
-  const minimap = new Minimap(world.lat, world.lon);
+  const hud = new Hud();
 
   // --- Time of day state ----------------------------------------------------------
   let hours = params.has("hours") ? parseFloat(params.get("hours")!) : 10;
@@ -146,33 +145,26 @@ async function init(): Promise<void> {
     reeds.setSeason(s);
   };
   applyDay(dayOfYear);
-  const status = () => hud.setStatus(weather.kind, timeSpeed, timePaused, seasonName, player.flying);
 
+  // State changes are reflected in the control panel's live readout (no
+  // always-on HUD) — keys just mutate state.
   window.addEventListener("keydown", (e) => {
     switch (e.code) {
       case "KeyC":
         weather.cycle();
-        status();
         break;
       case "KeyN":
         seasonIdx = (seasonIdx + 1) % SEASONS.length;
         applyDay(SEASONS[seasonIdx].dayOfYear);
-        status();
-        break;
-      case "KeyF": // fly toggle handled in Player; refresh the HUD indicator
-        status();
         break;
       case "KeyP":
         timePaused = !timePaused;
-        status();
         break;
       case "BracketLeft":
         timeSpeed = Math.max(1, timeSpeed / 2);
-        status();
         break;
       case "BracketRight":
         timeSpeed = Math.min(1920, timeSpeed * 2);
-        status();
         break;
       case "KeyG":
         lookIdx = (lookIdx + 1) % LOOK_MODES.length;
@@ -205,11 +197,11 @@ async function init(): Promise<void> {
     windDirDeg: THREE.MathUtils.radToDeg(wind.direction),
     quality: { dpr: renderer.getPixelRatio(), ao: true, bloom: 0.55, godRays: true, mist: true, cloudShadows: true, shadow: 4096, fogScale: 1, adaptive: false },
     setHours: (h) => { hours = h; },
-    setDayOfYear: (d) => { applyDay(d); status(); },
-    setSpeed: (s) => { timeSpeed = THREE.MathUtils.clamp(s, 1, 3600); status(); },
-    setPaused: (p) => { timePaused = p; status(); },
+    setDayOfYear: (d) => { applyDay(d); },
+    setSpeed: (s) => { timeSpeed = THREE.MathUtils.clamp(s, 1, 3600); },
+    setPaused: (p) => { timePaused = p; },
     setLook: (m) => { lookIdx = LOOK_MODES.indexOf(m); setLook(m); },
-    setWeather: (k) => { weather.set(k); status(); },
+    setWeather: (k) => { weather.set(k); },
     setWindDirDeg: (deg) => wind.setDirection(THREE.MathUtils.degToRad(deg)),
     setWindBase: (v) => wind.setBase(v),
     setFogScale: (v) => { dayNight.fogScale = v; },
@@ -227,6 +219,9 @@ async function init(): Promise<void> {
       else canvas.requestPointerLock?.();
     },
   });
+  // Minimap is folded into the panel (rendered only while it's open).
+  const minimap = new Minimap(world.lat, world.lon, panel.minimapContainer());
+
   // Adaptive quality ladder. A sustained sub-5-fps stall steps DOWN one rung;
   // a sustained comfortable framerate steps back UP, restoring the rung's
   // setting. (Emergency floor — if the user tweaks these in the panel during an
@@ -284,21 +279,21 @@ async function init(): Promise<void> {
     water.update(elapsed);
     reeds.update(elapsed);
 
-    hud.setTime(hours);
     hud.tickFps(now);
-    minimap.update(player.position, player.yaw, now);
-
-    panel.update({
-      hours,
-      fps: hud.lastFps,
-      dayOfYear,
-      timeSpeed,
-      paused: timePaused,
-      look: LOOK_MODES[lookIdx],
-      weather: weather.kind,
-      seasonName,
-      windBase: wind.base,
-    });
+    if (panel.isOpen()) {
+      minimap.update(player.position, player.yaw, now);
+      panel.update({
+        hours,
+        fps: hud.lastFps,
+        dayOfYear,
+        timeSpeed,
+        paused: timePaused,
+        look: LOOK_MODES[lookIdx],
+        weather: weather.kind,
+        seasonName,
+        windBase: wind.base,
+      });
+    }
 
     // Adaptive quality: drop a rung after 1 s below 5 fps; restore a rung after
     // 4 s comfortably above 50 fps.
@@ -327,8 +322,6 @@ async function init(): Promise<void> {
 
     composer.render(dt);
   });
-
-  status();
 }
 
 init().catch((err) => {

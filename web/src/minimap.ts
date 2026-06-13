@@ -14,7 +14,7 @@
 
 import type * as THREE from "three";
 
-const SIZE = 200; // canvas CSS pixels
+const SIZE = 264; // canvas CSS pixels — sized to the panel column
 const TILE = 256;
 const ZOOMS = [16, 15, 14];
 
@@ -23,38 +23,32 @@ export class Minimap {
   private readonly ctx: CanvasRenderingContext2D;
   private readonly tiles = new Map<string, HTMLImageElement | "missing" | "loading">();
   private zoomIdx = 0;
-  private visible = true;
   private lastDraw = 0;
 
+  /** @param container the panel slot the map renders into. */
   constructor(
     private readonly centerLat: number,
     private readonly centerLon: number,
+    container: HTMLElement,
   ) {
     this.canvas = document.createElement("canvas");
     // Render at 2x for retina crispness; CSS size stays SIZE.
     this.canvas.width = SIZE * 2;
     this.canvas.height = SIZE * 2;
     this.canvas.style.cssText = `
-      position: fixed; top: 14px; right: 14px; width: ${SIZE}px; height: ${SIZE}px;
-      border-radius: 50%; border: 2px solid rgba(255,255,255,0.55);
-      box-shadow: 0 2px 12px rgba(0,0,0,0.45); z-index: 11; pointer-events: none;
+      display: block; width: ${SIZE}px; height: ${SIZE}px; margin: 0 auto;
+      border-radius: 50%; border: 2px solid rgba(255,255,255,0.4);
+      box-shadow: 0 2px 12px rgba(0,0,0,0.45);
     `;
-    document.body.appendChild(this.canvas);
+    container.appendChild(this.canvas);
     const ctx = this.canvas.getContext("2d")!;
     ctx.scale(2, 2);
     this.ctx = ctx;
 
+    // M cycles zoom (close -> mid -> far -> close). The map is shown whenever
+    // the control panel is open, so there's no separate hide state.
     window.addEventListener("keydown", (e) => {
-      if (e.code !== "KeyM") return;
-      if (!this.visible) {
-        this.visible = true;
-        this.zoomIdx = 0;
-      } else if (this.zoomIdx < ZOOMS.length - 1) {
-        this.zoomIdx++;
-      } else {
-        this.visible = false;
-      }
-      this.canvas.style.display = this.visible ? "block" : "none";
+      if (e.code === "KeyM") this.zoomIdx = (this.zoomIdx + 1) % ZOOMS.length;
     });
   }
 
@@ -82,9 +76,10 @@ export class Minimap {
     return null;
   }
 
-  /** Throttled to ~10 fps — a minimap doesn't need more. */
+  /** Throttled to ~10 fps — a minimap doesn't need more. Call only while the
+   *  panel is open (the map isn't visible otherwise). */
   update(playerPos: THREE.Vector3, yaw: number, now: number): void {
-    if (!this.visible || now - this.lastDraw < 100) return;
+    if (now - this.lastDraw < 100) return;
     this.lastDraw = now;
 
     const ctx = this.ctx;

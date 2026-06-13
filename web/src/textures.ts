@@ -426,6 +426,42 @@ export function flowerTexture(): THREE.Texture {
 }
 
 /**
+ * Blossom card — a cluster of small soft pink/white blooms on a transparent
+ * card, alpha-tested. Scattered onto a fraction of deciduous crowns in spring
+ * to read as flowering trees. Near-white so a per-instance tint can vary the
+ * pink. The clustered, ragged layout matches the leaf-card crown look.
+ */
+export function blossomTexture(): THREE.Texture {
+  const size = 64;
+  const rng = makeRng(427);
+  const [canvas, ctx] = makeCanvas(size);
+  ctx.clearRect(0, 0, size, size);
+  // ~14 little blossoms scattered over the card.
+  for (let i = 0; i < 14; i++) {
+    const bx = 6 + rng() * (size - 12);
+    const by = 6 + rng() * (size - 12);
+    const r = 3 + rng() * 3;
+    // Soft pink-white petals around a paler core.
+    const pink = 0.7 + rng() * 0.3;
+    ctx.fillStyle = `rgba(255, ${Math.round(205 + pink * 40)}, ${Math.round(220 + pink * 25)}, 0.95)`;
+    for (let p = 0; p < 5; p++) {
+      const a = (p / 5) * Math.PI * 2 + rng() * 0.4;
+      ctx.beginPath();
+      ctx.ellipse(bx + Math.cos(a) * r, by + Math.sin(a) * r, r * 0.7, r * 0.45, a, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = "rgba(255, 248, 230, 0.95)";
+    ctx.beginPath();
+    ctx.arc(bx, by, r * 0.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/**
  * Reed/cattail card — alpha-tested texture for instanced water-edge reeds.
  * Tall near-vertical blades (so they read as rushes, not fanning grass) with
  * one brown cattail spike (the classic Typha "sausage"). Near-white green so

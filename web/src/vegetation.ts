@@ -8,7 +8,7 @@ import * as THREE from "three";
 import type { Vec2, WorldData } from "./types";
 import { distSqToSegment, makeRng, pointInPolygon, polygonBounds, scatterInPolygon } from "./geometry";
 import type { SeasonAppearance } from "./season";
-import { flowerTexture, foliageTexture, grassBladeTexture } from "./textures";
+import { blossomTexture, flowerTexture, foliageTexture, grassBladeTexture } from "./textures";
 
 // Sized for the 1 km default tile (1 km² of mostly-open ground). Grass at
 // 2.4 m spacing yields ~150k candidates over a full tile, so MAX_GRASS must
@@ -508,6 +508,44 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   placeTrees("conifer", conif, needleMat, barkMat, 6.2, false);
   placeTrees("birch", birch, leafMat, birchBarkMat, 6.5, true);
 
+  // --- Spring blossom: pink/white crowns on a fraction of broadleaf trees -----
+  // A sparse blossom card cluster overlaid on the canopy of ~35% of
+  // deciduous/birch trees; visible only in spring (toggled in setSeason like
+  // the wildflowers). Sways on the shared wind.
+  const blossomSpots = treeSpots.filter((t) => t.kind !== "conifer" && rng() < 0.35);
+  let blossomMesh: THREE.InstancedMesh | null = null;
+  if (blossomSpots.length > 0) {
+    const blossomGeo = leafyCanopyGeometry(rng, 1.7, 1.3, 7, 1.1, 2.2);
+    const blossomMat = new THREE.MeshStandardMaterial({
+      map: blossomTexture(),
+      alphaTest: 0.4,
+      side: THREE.DoubleSide,
+      roughness: 0.85,
+    });
+    addVegShader(blossomMat, uniforms, 0.07, 3.0, false, false, false); // sway only
+    blossomMesh = new THREE.InstancedMesh(blossomGeo, blossomMat, blossomSpots.length);
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const yAxis = new THREE.Vector3(0, 1, 0);
+    const v = new THREE.Vector3();
+    const s = new THREE.Vector3();
+    const c = new THREE.Color();
+    blossomSpots.forEach((t, i) => {
+      const scale = 0.8 + rng() * 0.6;
+      const y = heightAt(t.x, t.z) - 0.1;
+      q.setFromAxisAngle(yAxis, rng() * Math.PI * 2);
+      m.compose(v.set(t.x, y, t.z), q, s.set(scale, scale, scale));
+      blossomMesh!.setMatrixAt(i, m);
+      // Per-instance pink, near-white to a deeper blossom pink.
+      const p = 0.55 + rng() * 0.45;
+      c.setRGB(1.0, 0.72 + 0.2 * p, 0.78 + 0.15 * p);
+      blossomMesh!.setColorAt(i, c);
+    });
+    blossomMesh.castShadow = false;
+    blossomMesh.visible = false; // spring only
+    group.add(blossomMesh);
+  }
+
   // --- Fallen leaves: ground litter under broadleaf trees, autumn only -------
   // Flat foliage cards laid on the terrain around each deciduous/birch trunk
   // (conifers don't shed broadleaf). Shown only in autumn via setSeason — the
@@ -671,6 +709,8 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
       if (grassMesh) grassMesh.visible = !s.grassHidden;
       // Wildflowers only bloom in spring and summer.
       if (flowerMesh) flowerMesh.visible = s.name === "spring" || s.name === "summer";
+      // Tree blossom only in spring.
+      if (blossomMesh) blossomMesh.visible = s.name === "spring";
       // Fallen leaves only litter the ground in autumn.
       if (litterMesh) litterMesh.visible = s.name === "autumn";
     },

@@ -190,6 +190,10 @@ export class Terrain {
     const positions = new Float32Array(cols * rows * 3);
     const colors = new Float32Array(cols * rows * 3);
     const uvs = new Float32Array(cols * rows * 2);
+    // Per-vertex landuse id for the ground shader: 0 default, 1 forest,
+    // 2 farmland, 3 grass — derived from the same point-in-polygon test that
+    // already tints the vertex (so no extractor splat channel is needed).
+    const landuse = new Float32Array(cols * rows);
 
     // Landuse tint zones: forest floor darker, farmland brown-ish, grass fresh.
     const tintZones: { polys: Vec2[][]; color: THREE.Color; bounds: ReturnType<typeof polygonBounds>[] }[] = [
@@ -216,16 +220,20 @@ export class Terrain {
         // Multiplicative tint over the ground texture, with gentle noise so
         // large lawns don't look flat-shaded.
         tmp.copy(base);
-        for (const zone of tintZones) {
+        let lu = 0;
+        for (let zi = 0; zi < tintZones.length; zi++) {
+          const zone = tintZones[zi];
           for (let p = 0; p < zone.polys.length; p++) {
             const b = zone.bounds[p];
             if (x < b.minX || x > b.maxX || z < b.minZ || z > b.maxZ) continue;
             if (pointInPolygon(x, z, zone.polys[p])) {
               tmp.copy(zone.color);
+              lu = zi + 1; // 1 forest, 2 farmland, 3 grass
               break;
             }
           }
         }
+        landuse[i] = lu;
         const n = 0.92 + rng() * 0.16;
         colors[i * 3] = tmp.r * n;
         colors[i * 3 + 1] = tmp.g * n;
@@ -252,6 +260,7 @@ export class Terrain {
     geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
     geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
     geo.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
+    geo.setAttribute("aLanduse", new THREE.BufferAttribute(landuse, 1));
     geo.setIndex(new THREE.BufferAttribute(indices, 1));
     geo.computeVertexNormals();
 
@@ -288,10 +297,15 @@ export class Terrain {
       // Carry world XZ to the fragment shader so cloud shadows are anchored in
       // the world (they drift over the ground, not with the camera).
       shader.vertexShader = shader.vertexShader
-        .replace("#include <common>", "#include <common>\nvarying vec2 vCloudXZ;")
+        .replace(
+          "#include <common>",
+          "#include <common>\nvarying vec2 vCloudXZ;\nattribute float aLanduse;\nvarying float vLanduse;",
+        )
         .replace(
           "#include <begin_vertex>",
-          "#include <begin_vertex>\nvCloudXZ = (modelMatrix * vec4(transformed, 1.0)).xz;",
+          `#include <begin_vertex>
+          vCloudXZ = (modelMatrix * vec4(transformed, 1.0)).xz;
+          vLanduse = aLanduse;`,
         );
 
       shader.fragmentShader = shader.fragmentShader
@@ -303,6 +317,7 @@ export class Terrain {
           uniform float uCloudShadow;
           uniform vec2 uCloudShadowOffset;
           varying vec2 vCloudXZ;
+          varying float vLanduse;
           // Cheap 2-octave value noise for soft, broad cloud-shadow patches.
           float csHash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
           float csNoise(vec2 p){
@@ -320,6 +335,18 @@ export class Terrain {
           // Anti-tiling: a broad ~80 m brightness wave breaks up the 8 m albedo
           // tile so open fields stop reading as a hard grid.
           diffuseColor.rgb *= 0.88 + 0.24 * csNoise(vCloudXZ * 0.013 + 17.0);
+          {
+            // Per-landuse character (procedural, no extra texture samples).
+            // vLanduse interpolates across field edges -> soft natural seams.
+            float farmMask = 1.0 - smoothstep(0.4, 1.2, abs(vLanduse - 2.0));
+            float forestMask = 1.0 - smoothstep(0.4, 1.2, abs(vLanduse - 1.0));
+            // Ploughed farmland: parallel ~2.7 m furrow banding along one axis.
+            float furrow = sin(dot(vCloudXZ, vec2(0.95, 0.31)) * 2.3);
+            diffuseColor.rgb *= 1.0 + furrow * 0.12 * farmMask;
+            // Forest floor: darker, browner, littered (noise breakup).
+            vec3 floorTint = vec3(0.78, 0.72, 0.6) * (0.85 + 0.3 * csNoise(vCloudXZ * 0.6));
+            diffuseColor.rgb *= mix(vec3(1.0), floorTint, forestMask);
+          }
           // Snow is a cool near-white; mixing (not adding) keeps it from blowing out.
           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.90, 0.93, 0.97), uSnow);
           {

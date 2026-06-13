@@ -39,6 +39,8 @@ interface VegUniforms {
   uWindDir: { value: THREE.Vector2 };
   /** Gust-modulated wind strength (~0 … 1.4). */
   uWindStrength: { value: number };
+  /** 0 outside autumn, 1 in autumn — gates the per-tree autumn hue. */
+  uAutumn: { value: number };
 }
 
 /**
@@ -81,10 +83,11 @@ function addVegShader(
   snowOnTop: boolean,
   backlit: boolean,
   lod: boolean,
+  autumn = false,
 ): void {
   // r170 caches programs by onBeforeCompile.toString() — identical closure
   // source would silently share one program across different constants.
-  mat.customProgramCacheKey = () => `veg:${amplitude}:${heightRef}:${snowOnTop}:${backlit}:${lod}`;
+  mat.customProgramCacheKey = () => `veg:${amplitude}:${heightRef}:${snowOnTop}:${backlit}:${lod}:${autumn}`;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = uniforms.uTime;
     shader.uniforms.uSnow = uniforms.uSnow;
@@ -93,16 +96,18 @@ function addVegShader(
     shader.uniforms.uBacklit = uniforms.uBacklit;
     shader.uniforms.uWindDir = uniforms.uWindDir;
     shader.uniforms.uWindStrength = uniforms.uWindStrength;
+    if (autumn) shader.uniforms.uAutumn = uniforms.uAutumn;
     if (lod) shader.uniforms.uCamPos = uniforms.uCamPos;
     shader.vertexShader = shader.vertexShader
       .replace(
         "#include <common>",
-        `#include <common>\nuniform float uTime;\nuniform vec2 uWindDir;\nuniform float uWindStrength;${snowOnTop ? "\nvarying float vSnowUp;" : ""}${lod ? "\nattribute float aDetail;\nuniform vec3 uCamPos;" : ""}`,
+        `#include <common>\nuniform float uTime;\nuniform vec2 uWindDir;\nuniform float uWindStrength;${snowOnTop ? "\nvarying float vSnowUp;" : ""}${lod ? "\nattribute float aDetail;\nuniform vec3 uCamPos;" : ""}${autumn ? "\nattribute vec3 aAutumnColor;\nvarying vec3 vAutumnColor;" : ""}`,
       )
       .replace(
         "#include <begin_vertex>",
         `#include <begin_vertex>
         ${snowOnTop ? "vSnowUp = smoothstep(0.15, 0.7, normal.y);" : ""}
+        ${autumn ? "vAutumnColor = aAutumnColor;" : ""}
         {
           // Phase from instance world position so trees don't sway in sync.
           vec4 ipos = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
@@ -135,6 +140,17 @@ function addVegShader(
           "#include <color_fragment>",
           `#include <color_fragment>
           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.95, 0.96, 0.98), clamp(uSnow * vSnowUp, 0.0, 1.0));`,
+        );
+    }
+    if (autumn) {
+      // Per-tree autumn hue: in autumn each crown leans toward its own colour
+      // along a green->yellow->orange->red spread, so the forest turns unevenly
+      // rather than flipping to one flat orange. uAutumn gates it to the season.
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", "#include <common>\nuniform float uAutumn;\nvarying vec3 vAutumnColor;")
+        .replace(
+          "#include <color_fragment>",
+          "#include <color_fragment>\ndiffuseColor.rgb = mix(diffuseColor.rgb, vAutumnColor, uAutumn * 0.85);",
         );
     }
     if (backlit) {
@@ -322,6 +338,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     uSnow: { value: 0 },
     uWindDir: { value: new THREE.Vector2(1, 0) },
     uWindStrength: { value: 0.4 },
+    uAutumn: { value: 0 },
     uSunDirView: { value: new THREE.Vector3(0, -1, 0) },
     uSunColor: { value: new THREE.Color(1, 1, 1) },
     uBacklit: { value: 0 },
@@ -408,7 +425,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     roughness: 0.9,
   });
   const needleMat = new THREE.MeshStandardMaterial({ color: 0x2e5230, roughness: 0.9, flatShading: true });
-  addVegShader(leafMat, uniforms, 0.07, 3.5, true, true, true); // leaf-card canopies LOD
+  addVegShader(leafMat, uniforms, 0.07, 3.5, true, true, true, true); // leaf-card canopies LOD + per-tree autumn
   addVegShader(needleMat, uniforms, 0.045, 3.0, true, true, false); // solid cones, no card LOD
 
   // Shadows must honor the leaf alpha or canopies cast solid square blocks —
@@ -420,6 +437,20 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   const birch = birchGeometry(rng);
 
   const treeColliders: number[] = [];
+
+  // Per-tree autumn hue spread: late-green → yellow → orange → red. Each crown
+  // picks a point along this so an autumn forest turns unevenly.
+  const AUTUMN_RAMP = [
+    new THREE.Color(0x6f8a3a),
+    new THREE.Color(0xc9a82e),
+    new THREE.Color(0xc4701c),
+    new THREE.Color(0x9e2f12),
+  ];
+  const autumnColorAt = (t: number, out: THREE.Color): void => {
+    const f = t * (AUTUMN_RAMP.length - 1);
+    const i = Math.min(AUTUMN_RAMP.length - 2, Math.floor(f));
+    out.copy(AUTUMN_RAMP[i]).lerp(AUTUMN_RAMP[i + 1], f - i);
+  };
 
   const placeTrees = (
     kind: TreeKind,
@@ -439,6 +470,9 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     const v = new THREE.Vector3();
     const s = new THREE.Vector3();
     const c = new THREE.Color();
+    const ac = new THREE.Color();
+    // Per-instance autumn target colour (leaf canopies only — conifers stay green).
+    const autumnCol = leafCanopy ? new Float32Array(spots.length * 3) : null;
     spots.forEach((t, i) => {
       // ~12% saplings, the rest a broad mature size spread.
       const scale = rng() < 0.12 ? 0.45 + rng() * 0.2 : 0.8 + rng() * 0.6;
@@ -452,8 +486,17 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
       const bright = 0.82 + rng() * 0.18;
       c.setRGB(bright * (1 + 0.06 * (rng() - 0.5)), bright, bright * (1 - 0.06 * (rng() - 0.5)));
       canopyMesh.setColorAt(i, c);
+      if (autumnCol) {
+        autumnColorAt(rng(), ac);
+        autumnCol[i * 3] = ac.r;
+        autumnCol[i * 3 + 1] = ac.g;
+        autumnCol[i * 3 + 2] = ac.b;
+      }
       treeColliders.push(t.x, y, t.z, 0.25 * scale, treeH * scale);
     });
+    if (autumnCol) {
+      canopyMesh.geometry.setAttribute("aAutumnColor", new THREE.InstancedBufferAttribute(autumnCol, 3));
+    }
     trunkMesh.castShadow = true;
     canopyMesh.castShadow = true;
     canopyMesh.receiveShadow = true;
@@ -618,7 +661,12 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     },
     setSeason(s: SeasonAppearance) {
       uniforms.uSnow.value = s.snow;
-      leafMat.color.copy(s.deciduousColor); // conifers stay evergreen
+      const isAutumn = s.name === "autumn";
+      // Autumn colour is driven per-tree in the shader (uAutumn), so keep the
+      // leaf base near-neutral then; other seasons use the flat season colour.
+      uniforms.uAutumn.value = isAutumn ? 1 : 0;
+      if (isAutumn) leafMat.color.setRGB(0.9, 0.9, 0.86);
+      else leafMat.color.copy(s.deciduousColor); // conifers stay evergreen
       grassMat.color.copy(s.grassColor);
       if (grassMesh) grassMesh.visible = !s.grassHidden;
       // Wildflowers only bloom in spring and summer.

@@ -76,3 +76,48 @@ export const SEASONS: SeasonAppearance[] = [
     grassHidden: false,
   },
 ];
+
+/**
+ * Blend the continuous nature parameters between the two seasons that bracket
+ * a given day of the year, so dragging the control-panel date scrubs foliage
+ * smoothly instead of snapping at the four keyframes. The year is circular —
+ * winter (day 355) wraps forward to spring (day 105) across New Year.
+ *
+ * The discrete fields can't lerp: `name` snaps to the nearer season (drives
+ * name-keyed effects like blossom/reeds), and `grassHidden` follows the
+ * blended snow cover. `dayOfYear` is the exact requested day so the sun path
+ * matches the date precisely.
+ */
+export function seasonForDay(dayOfYear: number): SeasonAppearance {
+  const sorted = [...SEASONS].sort((a, b) => a.dayOfYear - b.dayOfYear);
+  const n = sorted.length;
+  const d = (((Math.round(dayOfYear) - 1) % 365) + 365) % 365 + 1; // 1..365
+
+  // Walk to the last keyframe at or before d; its successor (wrapping past
+  // New Year, +365) is the upper bracket. Days before the first keyframe fall
+  // through to the wrapped winter->spring segment.
+  let lo = sorted[n - 1];
+  let loDay = lo.dayOfYear - 365;
+  let hi = sorted[0];
+  let hiDay = hi.dayOfYear;
+  for (let i = 0; i < n; i++) {
+    if (sorted[i].dayOfYear <= d) {
+      lo = sorted[i];
+      loDay = sorted[i].dayOfYear;
+      hi = i + 1 < n ? sorted[i + 1] : sorted[0];
+      hiDay = i + 1 < n ? sorted[i + 1].dayOfYear : sorted[0].dayOfYear + 365;
+    }
+  }
+
+  const t = (d - loDay) / (hiDay - loDay);
+  const snow = THREE.MathUtils.lerp(lo.snow, hi.snow, t);
+  return {
+    name: (t < 0.5 ? lo : hi).name,
+    dayOfYear: d,
+    snow,
+    groundTint: lo.groundTint.clone().lerp(hi.groundTint, t),
+    deciduousColor: lo.deciduousColor.clone().lerp(hi.deciduousColor, t),
+    grassColor: lo.grassColor.clone().lerp(hi.grassColor, t),
+    grassHidden: snow > 0.5,
+  };
+}

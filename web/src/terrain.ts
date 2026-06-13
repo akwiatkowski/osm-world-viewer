@@ -6,10 +6,19 @@
 import * as THREE from "three";
 import type { Vec2, WaterwayData, WorldData } from "./types";
 import { distSqToPolyline, makeRng, pointInPolygon, polygonBounds } from "./geometry";
+import type { SeasonAppearance } from "./season";
 import { groundTexture } from "./textures";
 
 /** How far below the surrounding bank a pond bed sits (meters). */
 const WATER_BED_DEPTH = 1.2;
+
+/**
+ * A `natural=water` polygon whose ring vertices span more than this height
+ * (meters) is treated as flowing/riverside water on a slope rather than a
+ * flat pond: its bed is carved *relative* to local grade and its surface
+ * drapes the terrain, instead of flooding the whole polygon to one level.
+ */
+const FLAT_WATER_MAX_SPREAD = 2.5;
 
 /**
  * Stream channel depth scales with mapped width: a 2 m ditch cuts ~0.6 m,
@@ -32,8 +41,18 @@ export class Terrain {
   readonly depth: number;
   /** Mutable copy of heights — water carving happens before mesh build. */
   private readonly heights: Float32Array;
-  /** Per-water-polygon surface level, computed during carving. */
-  readonly waterLevels: number[];
+  /**
+   * Per-water-polygon surface level computed during carving. A `null` entry
+   * marks a sloped/riverside body whose surface drapes the terrain rather
+   * than sitting at one flat level (see {@link carveWaterBed}).
+   */
+  readonly waterLevels: (number | null)[];
+
+  /** Season uniforms shared with the ground material's shader patch. */
+  private readonly seasonUniforms = {
+    uSnow: { value: 0 },
+    uGroundTint: { value: new THREE.Color(1, 1, 1) },
+  };
 
   constructor(world: WorldData) {
     const t = world.terrain;
@@ -79,14 +98,26 @@ export class Terrain {
 
   /**
    * Lower the terrain inside a water polygon so the animated water plane has
-   * an actual basin to sit in (SRTM is far too coarse to capture ponds).
-   * Water level = lowest ring vertex height; bed dips below it with a smooth
-   * edge falloff. Returns the water surface level.
+   * an actual basin to sit in (SRTM is far too coarse to capture water).
+   *
+   * Two regimes, chosen by how much the ring vertices vary in height:
+   * - **Flat pond** (spread ≤ {@link FLAT_WATER_MAX_SPREAD}): bed dips below
+   *   the *lowest* ring vertex; the surface is one flat level. Returns it.
+   * - **Sloped / riverside** (larger spread): a flat level would flood the
+   *   whole polygon to its lowest vertex, drowning the high bank. Instead the
+   *   bed is carved *relative* to local grade so the basin follows the slope,
+   *   and `null` is returned to tell water.ts to drape the surface on terrain.
    */
-  private carveWaterBed(poly: Vec2[]): number {
-    let level = Infinity;
-    for (const [x, z] of poly) level = Math.min(level, this.heightAt(x, z));
-    if (!isFinite(level)) return 0;
+  private carveWaterBed(poly: Vec2[]): number | null {
+    let minLevel = Infinity;
+    let maxLevel = -Infinity;
+    for (const [x, z] of poly) {
+      const h = this.heightAt(x, z);
+      minLevel = Math.min(minLevel, h);
+      maxLevel = Math.max(maxLevel, h);
+    }
+    if (!isFinite(minLevel)) return 0;
+    const sloped = maxLevel - minLevel > FLAT_WATER_MAX_SPREAD;
 
     const { minX, minZ, maxX, maxZ } = polygonBounds(poly);
     const c0 = Math.max(0, Math.floor(((minX + this.width / 2) / this.width) * (this.cols - 1)));
@@ -100,18 +131,22 @@ export class Terrain {
         const z = this.rowZ(r);
         if (!pointInPolygon(x, z, poly)) continue;
         // Distance to polygon edge approximated by nearest-vertex distance —
-        // good enough for a soft bank on small ponds.
+        // good enough for a soft bank.
         let edgeDist = Infinity;
         for (const [px, pz] of poly) {
           edgeDist = Math.min(edgeDist, Math.hypot(x - px, z - pz));
         }
         const falloff = Math.min(1, edgeDist / 6);
-        const bed = level - WATER_BED_DEPTH * (0.3 + 0.7 * falloff);
+        const dip = WATER_BED_DEPTH * (0.3 + 0.7 * falloff);
         const i = r * this.cols + c;
-        this.heights[i] = Math.min(this.heights[i], bed);
+        // Sloped: subtract from local grade so the channel descends with the
+        // bank. Flat: clamp down toward one bed level under the lowest vertex.
+        this.heights[i] = sloped ? this.heights[i] - dip : Math.min(this.heights[i], minLevel - dip);
       }
     }
-    return level - 0.15; // water surface slightly below the bank
+    // Flat ponds sit at a single level just below the bank; sloped bodies
+    // drape (null) — water.ts samples terrain per vertex instead.
+    return sloped ? null : minLevel - 0.15;
   }
 
   /**
@@ -222,11 +257,41 @@ export class Terrain {
       roughness: 0.95,
       metalness: 0,
     });
+    this.patchSeasonShader(mat);
 
     const mesh = new THREE.Mesh(geo, mat);
     mesh.receiveShadow = true;
     mesh.name = "terrain";
     return mesh;
+  }
+
+  /**
+   * Inject a season tint into the ground material: a multiplicative color
+   * (warm in autumn, fresh in spring) and a blend toward snow-white driven
+   * by {@link seasonUniforms}. The tile is a near-flat lowland heightfield,
+   * so snow is applied uniformly rather than slope-masked.
+   */
+  private patchSeasonShader(mat: THREE.MeshStandardMaterial): void {
+    mat.customProgramCacheKey = () => "terrain-season";
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uSnow = this.seasonUniforms.uSnow;
+      shader.uniforms.uGroundTint = this.seasonUniforms.uGroundTint;
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", "#include <common>\nuniform float uSnow;\nuniform vec3 uGroundTint;")
+        .replace(
+          "#include <color_fragment>",
+          `#include <color_fragment>
+          diffuseColor.rgb *= uGroundTint;
+          // Snow is a cool near-white; mixing (not adding) keeps it from blowing out.
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.90, 0.93, 0.97), uSnow);`,
+        );
+    };
+  }
+
+  /** Repaint the ground for the given season (instant — just uniforms). */
+  setSeason(s: SeasonAppearance): void {
+    this.seasonUniforms.uSnow.value = s.snow;
+    this.seasonUniforms.uGroundTint.value.copy(s.groundTint);
   }
 
   /** Raw buffers for the Rapier static trimesh collider. */

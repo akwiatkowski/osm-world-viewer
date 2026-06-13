@@ -7,10 +7,27 @@
 import * as THREE from "three";
 import type { Vec2, WorldData } from "./types";
 import { distSqToSegment, makeRng, pointInPolygon, polygonBounds, scatterInPolygon } from "./geometry";
-import { grassBladeTexture } from "./textures";
+import type { SeasonAppearance } from "./season";
+import { flowerTexture, foliageTexture, grassBladeTexture } from "./textures";
 
 const MAX_TREES = 4000;
 const MAX_GRASS = 70000;
+const MAX_FLOWERS = 9000;
+
+/** Wildflower palette (Polish meadow): white daisy, yellow, poppy red, cornflower blue. */
+const FLOWER_COLORS = [0xffffff, 0xf6d743, 0xd94b3a, 0x6f8fd8];
+
+/** Shared per-frame / per-season uniforms bound into every veg material. */
+interface VegUniforms {
+  uTime: { value: number };
+  uSnow: { value: number };
+  /** Sun travel direction (sun→scene) in VIEW space — for leaf backlight. */
+  uSunDirView: { value: THREE.Vector3 };
+  /** Current sunlight color (warm at golden hour). */
+  uSunColor: { value: THREE.Color };
+  /** Backlight strength, folded with daylight so it fades out at night. */
+  uBacklit: { value: number };
+}
 
 export interface VegetationResult {
   group: THREE.Group;
@@ -18,20 +35,46 @@ export interface VegetationResult {
   treeColliders: number[];
   /** Call once per frame with elapsed seconds to drive the wind. */
   update(time: number): void;
+  /**
+   * Feed the current sun for leaf backlighting.
+   * @param dirView sun travel direction (sun→scene) in view space
+   * @param color   current sunlight color
+   * @param strength 0..1 (typically dayFactor) — fades the glow out at night
+   */
+  setSun(dirView: THREE.Vector3, color: THREE.Color, strength: number): void;
+  /** Repaint foliage/grass for the season (instant — colors + a uniform). */
+  setSeason(s: SeasonAppearance): void;
 }
 
-/** Inject world-position-phased sway into an instanced material. */
-function addWind(mat: THREE.Material, uniforms: { uTime: { value: number } }, amplitude: number, heightRef: number): void {
+/**
+ * Inject wind sway (vertex) and, optionally, a snow dusting on up-facing
+ * faces (fragment) into an instanced material. Snow uses the object-space
+ * normal: trees only rotate about Y, so local up ≈ world up — top faces
+ * whiten, undersides stay clear, scaled by the shared snow uniform.
+ */
+function addVegShader(
+  mat: THREE.Material,
+  uniforms: VegUniforms,
+  amplitude: number,
+  heightRef: number,
+  snowOnTop: boolean,
+  backlit: boolean,
+): void {
   // r170 caches programs by onBeforeCompile.toString() — identical closure
-  // source would silently share one program across different sway constants.
-  mat.customProgramCacheKey = () => `wind:${amplitude}:${heightRef}`;
+  // source would silently share one program across different constants.
+  mat.customProgramCacheKey = () => `veg:${amplitude}:${heightRef}:${snowOnTop}:${backlit}`;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = uniforms.uTime;
+    shader.uniforms.uSnow = uniforms.uSnow;
+    shader.uniforms.uSunDirView = uniforms.uSunDirView;
+    shader.uniforms.uSunColor = uniforms.uSunColor;
+    shader.uniforms.uBacklit = uniforms.uBacklit;
     shader.vertexShader = shader.vertexShader
-      .replace("#include <common>", "#include <common>\nuniform float uTime;")
+      .replace("#include <common>", `#include <common>\nuniform float uTime;${snowOnTop ? "\nvarying float vSnowUp;" : ""}`)
       .replace(
         "#include <begin_vertex>",
         `#include <begin_vertex>
+        ${snowOnTop ? "vSnowUp = smoothstep(0.15, 0.7, normal.y);" : ""}
         {
           // Phase from instance world position so trees don't sway in sync.
           vec4 ipos = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
@@ -42,23 +85,123 @@ function addWind(mat: THREE.Material, uniforms: { uTime: { value: number } }, am
           transformed.z += cos(uTime * 1.3 + phase) * ${(amplitude * 0.7).toFixed(3)} * strength;
         }`,
       );
+    if (snowOnTop) {
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", "#include <common>\nuniform float uSnow;\nvarying float vSnowUp;")
+        .replace(
+          "#include <color_fragment>",
+          `#include <color_fragment>
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.95, 0.96, 0.98), clamp(uSnow * vSnowUp, 0.0, 1.0));`,
+        );
+    }
+    if (backlit) {
+      // Cheap leaf transmission: glow when the sun sits behind the canopy
+      // relative to the camera. vViewPosition points fragment→camera, so it
+      // aligns with the sun's travel direction exactly in that back-lit case.
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          "#include <common>",
+          "#include <common>\nuniform vec3 uSunDirView;\nuniform vec3 uSunColor;\nuniform float uBacklit;",
+        )
+        .replace(
+          "#include <emissivemap_fragment>",
+          `#include <emissivemap_fragment>
+          {
+            float bl = pow(clamp(dot(normalize(vViewPosition), uSunDirView), 0.0, 1.0), 3.0);
+            totalEmissiveRadiance += uSunColor * (bl * uBacklit);
+          }`,
+        );
+    }
   };
 }
 
-/** Deciduous: stubby trunk + irregular blob canopy (jittered icosphere). */
+/**
+ * A canopy built from many small leaf cards scattered through an ellipsoid.
+ * Each card is a quad facing radially outward (so it lights like a rounded
+ * crown) carrying the alpha-tested foliage texture — overlapping cards give
+ * a full but ragged, leafy silhouette instead of a solid blob. The cluster
+ * sits with its bottom near `baseY` (the trunk top).
+ */
+function leafyCanopyGeometry(
+  rng: () => number,
+  rx: number,
+  ry: number,
+  cards: number,
+  cardSize: number,
+  baseY: number,
+): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  const n = new THREE.Vector3();
+  const tan = new THREE.Vector3();
+  const bit = new THREE.Vector3();
+  const up = new THREE.Vector3(0, 1, 0);
+  const cornerY = baseY + ry; // raise the cluster so it rests atop the trunk
+  let vbase = 0;
+  for (let k = 0; k < cards; k++) {
+    // Uniform-ish point inside the unit ball, scaled to the ellipsoid.
+    let px = 0;
+    let py = 0;
+    let pz = 0;
+    do {
+      px = rng() * 2 - 1;
+      py = rng() * 2 - 1;
+      pz = rng() * 2 - 1;
+    } while (px * px + py * py + pz * pz > 1);
+    px *= rx;
+    py *= ry;
+    pz *= rx;
+    // Outward ellipsoid normal at the point (gradient of x²/rx²+y²/ry²+z²/rz²).
+    n.set(px / (rx * rx), py / (ry * ry), pz / (rx * rx));
+    if (n.lengthSq() < 1e-6) n.set(0, 1, 0);
+    n.normalize();
+    // Tangent frame perpendicular to the card normal.
+    if (Math.abs(n.y) > 0.99) tan.set(1, 0, 0);
+    else tan.copy(up).cross(n).normalize();
+    bit.copy(n).cross(tan).normalize();
+    const s = cardSize * (0.7 + rng() * 0.6);
+    for (const [cu, cv] of [
+      [-1, -1],
+      [1, -1],
+      [1, 1],
+      [-1, 1],
+    ]) {
+      positions.push(
+        px + tan.x * cu * s + bit.x * cv * s,
+        cornerY + py + tan.y * cu * s + bit.y * cv * s,
+        pz + tan.z * cu * s + bit.z * cv * s,
+      );
+      normals.push(n.x, n.y, n.z);
+    }
+    uvs.push(0, 0, 1, 0, 1, 1, 0, 1);
+    indices.push(vbase, vbase + 1, vbase + 2, vbase, vbase + 2, vbase + 3);
+    vbase += 4;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  return geo;
+}
+
+/** Deciduous: stubby trunk + a broad leafy crown. */
 function deciduousGeometry(rng: () => number): { trunk: THREE.BufferGeometry; canopy: THREE.BufferGeometry } {
   const trunkH = 2.2;
   const trunk = new THREE.CylinderGeometry(0.14, 0.22, trunkH, 6);
   trunk.translate(0, trunkH / 2, 0);
+  const canopy = leafyCanopyGeometry(rng, 1.9, 1.5, 16, 1.2, trunkH);
+  return { trunk, canopy };
+}
 
-  const canopy = new THREE.IcosahedronGeometry(1.9, 1);
-  const pos = canopy.getAttribute("position");
-  for (let i = 0; i < pos.count; i++) {
-    const k = 0.8 + rng() * 0.45;
-    pos.setXYZ(i, pos.getX(i) * k, pos.getY(i) * k * 0.85, pos.getZ(i) * k);
-  }
-  canopy.translate(0, trunkH + 1.4, 0);
-  canopy.computeVertexNormals();
+/** Birch: tall slender pale trunk + a small, sparse, lighter crown. */
+function birchGeometry(rng: () => number): { trunk: THREE.BufferGeometry; canopy: THREE.BufferGeometry } {
+  const trunkH = 3.2;
+  const trunk = new THREE.CylinderGeometry(0.08, 0.13, trunkH, 6);
+  trunk.translate(0, trunkH / 2, 0);
+  const canopy = leafyCanopyGeometry(rng, 1.25, 1.7, 11, 0.95, trunkH);
   return { trunk, canopy };
 }
 
@@ -124,7 +267,13 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   const rng = makeRng(7331);
   const group = new THREE.Group();
   group.name = "vegetation";
-  const uniforms = { uTime: { value: 0 } };
+  const uniforms: VegUniforms = {
+    uTime: { value: 0 },
+    uSnow: { value: 0 },
+    uSunDirView: { value: new THREE.Vector3(0, -1, 0) },
+    uSunColor: { value: new THREE.Color(1, 1, 1) },
+    uBacklit: { value: 0 },
+  };
 
   // Precompute road segments for "don't plant on the road" rejection.
   const roadSegs: { ax: number; az: number; bx: number; bz: number; halfSq: number }[] = [];
@@ -167,46 +316,69 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   const plantable = (x: number, z: number): boolean =>
     Math.abs(x) <= half && Math.abs(z) <= half && !onRoad(x, z) && !inBuilding(x, z) && !inWater(x, z);
 
-  let treeSpots: { x: number; z: number; conifer: boolean }[] = [];
+  type TreeKind = "decid" | "conifer" | "birch";
+  // Polish lowland mix: pine-heavy forests (Lasy Państwowe ~58% pine), with
+  // birch as the common pioneer/edge species and broadleaf elsewhere.
+  const forestKind = (): TreeKind => (rng() < 0.55 ? "conifer" : rng() < 0.78 ? "decid" : "birch");
+  const treeRowKind = (): TreeKind => (rng() < 0.3 ? "conifer" : rng() < 0.78 ? "decid" : "birch");
+  const fieldKind = (): TreeKind => (rng() < 0.65 ? "decid" : "birch");
+
+  let treeSpots: { x: number; z: number; kind: TreeKind }[] = [];
   for (const forest of world.forests) {
     for (const [x, z] of scatterInPolygon(forest, 4.5, rng, plantable)) {
-      // Polish forests skew coniferous (pine ~58% of stands, Lasy Państwowe).
-      treeSpots.push({ x, z, conifer: rng() < 0.6 });
+      treeSpots.push({ x, z, kind: forestKind() });
     }
   }
   for (const [x, z] of world.trees) {
-    if (plantable(x, z)) treeSpots.push({ x, z, conifer: rng() < 0.3 });
+    if (plantable(x, z)) treeSpots.push({ x, z, kind: treeRowKind() });
   }
   // A few scattered field trees outside forests keep open areas alive.
   for (const grassPoly of world.grass) {
     for (const [x, z] of scatterInPolygon(grassPoly, 28, rng, plantable)) {
-      if (rng() < 0.5) treeSpots.push({ x, z, conifer: false });
+      if (rng() < 0.5) treeSpots.push({ x, z, kind: fieldKind() });
     }
   }
   if (treeSpots.length > MAX_TREES) treeSpots = treeSpots.slice(0, MAX_TREES);
 
   const barkMat = new THREE.MeshStandardMaterial({ color: 0x5e4630, roughness: 1.0 });
-  const leafMat = new THREE.MeshStandardMaterial({ color: 0x4e7a3a, roughness: 0.9, flatShading: true });
+  const birchBarkMat = new THREE.MeshStandardMaterial({ color: 0xd8dad2, roughness: 0.85 });
+  // leafMat (deciduous + birch crowns): alpha-tested foliage cards. Its color
+  // carries the season hue; per-instance colors are near-white brightness/warmth
+  // jitter that multiplies over it, so a season change is just a color swap.
+  // Conifers keep their evergreen needle color.
+  const foliageMap = foliageTexture();
+  const leafMat = new THREE.MeshStandardMaterial({
+    map: foliageMap,
+    alphaTest: 0.45,
+    side: THREE.DoubleSide,
+    color: 0x4e7a3a,
+    roughness: 0.9,
+  });
   const needleMat = new THREE.MeshStandardMaterial({ color: 0x2e5230, roughness: 0.9, flatShading: true });
-  addWind(leafMat, uniforms, 0.07, 3.5);
-  addWind(needleMat, uniforms, 0.045, 3.0);
+  addVegShader(leafMat, uniforms, 0.07, 3.5, true, true);
+  addVegShader(needleMat, uniforms, 0.045, 3.0, true, true);
+
+  // Shadows must honor the leaf alpha or canopies cast solid square blocks —
+  // a depth material carrying the same cutout gives dappled shade instead.
+  const leafDepthMat = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: foliageMap, alphaTest: 0.45 });
 
   const decid = deciduousGeometry(rng);
   const conif = coniferGeometry();
+  const birch = birchGeometry(rng);
 
-  const decidSpots = treeSpots.filter((t) => !t.conifer);
-  const conifSpots = treeSpots.filter((t) => t.conifer);
   const treeColliders: number[] = [];
 
   const placeTrees = (
-    spots: { x: number; z: number }[],
+    kind: TreeKind,
     geo: { trunk: THREE.BufferGeometry; canopy: THREE.BufferGeometry },
     canopyMat: THREE.MeshStandardMaterial,
-    colorBase: THREE.Color,
+    trunkMat: THREE.MeshStandardMaterial,
     treeH: number,
+    leafCanopy: boolean,
   ): void => {
+    const spots = treeSpots.filter((t) => t.kind === kind);
     if (spots.length === 0) return;
-    const trunkMesh = new THREE.InstancedMesh(geo.trunk, barkMat, spots.length);
+    const trunkMesh = new THREE.InstancedMesh(geo.trunk, trunkMat, spots.length);
     const canopyMesh = new THREE.InstancedMesh(geo.canopy, canopyMat, spots.length);
     const m = new THREE.Matrix4();
     const q = new THREE.Quaternion();
@@ -215,24 +387,30 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     const s = new THREE.Vector3();
     const c = new THREE.Color();
     spots.forEach((t, i) => {
-      const scale = 0.75 + rng() * 0.7;
+      // ~12% saplings, the rest a broad mature size spread.
+      const scale = rng() < 0.12 ? 0.45 + rng() * 0.2 : 0.8 + rng() * 0.6;
       const y = heightAt(t.x, t.z) - 0.1;
       q.setFromAxisAngle(yAxis, rng() * Math.PI * 2);
       m.compose(v.set(t.x, y, t.z), q, s.set(scale, scale * (0.9 + rng() * 0.25), scale));
       trunkMesh.setMatrixAt(i, m);
       canopyMesh.setMatrixAt(i, m);
-      c.copy(colorBase).offsetHSL((rng() - 0.5) * 0.04, (rng() - 0.5) * 0.15, (rng() - 0.5) * 0.08);
+      // Near-white jitter: brightness varies tree to tree, with a faint
+      // warm/cool R↔B skew for subtle hue diversity over the season base.
+      const bright = 0.82 + rng() * 0.18;
+      c.setRGB(bright * (1 + 0.06 * (rng() - 0.5)), bright, bright * (1 - 0.06 * (rng() - 0.5)));
       canopyMesh.setColorAt(i, c);
       treeColliders.push(t.x, y, t.z, 0.25 * scale, treeH * scale);
     });
     trunkMesh.castShadow = true;
     canopyMesh.castShadow = true;
     canopyMesh.receiveShadow = true;
+    if (leafCanopy) canopyMesh.customDepthMaterial = leafDepthMat;
     group.add(trunkMesh, canopyMesh);
   };
 
-  placeTrees(decidSpots, decid, leafMat, new THREE.Color(0x4e7a3a), 5.5);
-  placeTrees(conifSpots, conif, needleMat, new THREE.Color(0x2e5230), 6.2);
+  placeTrees("decid", decid, leafMat, barkMat, 5.5, true);
+  placeTrees("conifer", conif, needleMat, barkMat, 6.2, false);
+  placeTrees("birch", birch, leafMat, birchBarkMat, 6.5, true);
 
   // --- Grass tufts -------------------------------------------------------------
   const grassMat = new THREE.MeshStandardMaterial({
@@ -241,7 +419,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     side: THREE.DoubleSide,
     roughness: 0.9,
   });
-  addWind(grassMat, uniforms, 0.12, 0.6);
+  addVegShader(grassMat, uniforms, 0.12, 0.6, false, false);
 
   const forestBounds = world.forests.map(polygonBounds);
   const inForest = (x: number, z: number): boolean => {
@@ -254,38 +432,75 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   };
 
   const tufts: Vec2[] = [];
+  // Wildflowers share the grass sweep: scattered in open meadow only.
+  const flowerSpots: { x: number; z: number; color: number }[] = [];
   const spacing = 2.4;
   for (let gz = -half; gz <= half && tufts.length < MAX_GRASS; gz += spacing) {
     for (let gx = -half; gx <= half && tufts.length < MAX_GRASS; gx += spacing) {
       const x = gx + (rng() - 0.5) * spacing;
       const z = gz + (rng() - 0.5) * spacing;
-      // Sparse in forests (shade), none on roads/buildings/water.
+      // None on roads/buildings/water.
       if (onRoad(x, z) || inBuilding(x, z) || inWater(x, z)) continue;
-      if (inForest(x, z) && rng() < 0.7) continue;
+      const inF = inForest(x, z);
+      if (inF && rng() < 0.7) continue; // sparse in forest shade
       tufts.push([x, z]);
+      // A few percent of open-meadow spots also get a wildflower.
+      if (!inF && rng() < 0.06 && flowerSpots.length < MAX_FLOWERS) {
+        flowerSpots.push({ x, z, color: FLOWER_COLORS[(rng() * FLOWER_COLORS.length) | 0] });
+      }
     }
   }
 
+  let grassMesh: THREE.InstancedMesh | null = null;
   if (tufts.length > 0) {
-    const grassMesh = new THREE.InstancedMesh(grassGeometry(), grassMat, tufts.length);
+    grassMesh = new THREE.InstancedMesh(grassGeometry(), grassMat, tufts.length);
     const m = new THREE.Matrix4();
     const q = new THREE.Quaternion();
     const yAxis = new THREE.Vector3(0, 1, 0);
     const v = new THREE.Vector3();
     const s = new THREE.Vector3();
     const c = new THREE.Color();
-    const base = new THREE.Color(0x93b35e);
     tufts.forEach(([x, z], i) => {
       q.setFromAxisAngle(yAxis, rng() * Math.PI);
       const w = 0.3 + rng() * 0.25;
       const h = 0.28 + rng() * 0.3;
       m.compose(v.set(x, heightAt(x, z) - 0.02, z), q, s.set(w, h, w));
-      grassMesh.setMatrixAt(i, m);
-      c.copy(base).offsetHSL((rng() - 0.5) * 0.03, (rng() - 0.5) * 0.2, (rng() - 0.5) * 0.1);
-      grassMesh.setColorAt(i, c);
+      grassMesh!.setMatrixAt(i, m);
+      // Near-white jitter multiplied over grassMat.color (the season hue).
+      const b = 0.85 + rng() * 0.18;
+      c.setRGB(b * (1 + 0.05 * (rng() - 0.5)), b, b * (1 - 0.05 * (rng() - 0.5)));
+      grassMesh!.setColorAt(i, c);
     });
     // Grass neither casts nor receives crisp shadows — too noisy, costs fill.
     group.add(grassMesh);
+  }
+
+  // --- Wildflowers (spring/summer only) ----------------------------------------
+  const flowerMat = new THREE.MeshStandardMaterial({
+    map: flowerTexture(),
+    alphaTest: 0.5,
+    side: THREE.DoubleSide,
+    roughness: 0.85,
+  });
+  addVegShader(flowerMat, uniforms, 0.1, 0.5, false, false); // sway like grass, no snow
+  let flowerMesh: THREE.InstancedMesh | null = null;
+  if (flowerSpots.length > 0) {
+    flowerMesh = new THREE.InstancedMesh(grassGeometry(), flowerMat, flowerSpots.length);
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const yAxis = new THREE.Vector3(0, 1, 0);
+    const v = new THREE.Vector3();
+    const s = new THREE.Vector3();
+    const c = new THREE.Color();
+    flowerSpots.forEach((f, i) => {
+      q.setFromAxisAngle(yAxis, rng() * Math.PI);
+      const sz = 0.22 + rng() * 0.16;
+      m.compose(v.set(f.x, heightAt(f.x, f.z) - 0.02, f.z), q, s.set(sz, sz + 0.12, sz));
+      flowerMesh!.setMatrixAt(i, m);
+      c.set(f.color);
+      flowerMesh!.setColorAt(i, c);
+    });
+    group.add(flowerMesh);
   }
 
   return {
@@ -293,6 +508,19 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     treeColliders,
     update(time: number) {
       uniforms.uTime.value = time;
+    },
+    setSun(dirView: THREE.Vector3, color: THREE.Color, strength: number) {
+      uniforms.uSunDirView.value.copy(dirView);
+      uniforms.uSunColor.value.copy(color);
+      uniforms.uBacklit.value = strength * 0.7;
+    },
+    setSeason(s: SeasonAppearance) {
+      uniforms.uSnow.value = s.snow;
+      leafMat.color.copy(s.deciduousColor); // conifers stay evergreen
+      grassMat.color.copy(s.grassColor);
+      if (grassMesh) grassMesh.visible = !s.grassHidden;
+      // Wildflowers only bloom in spring and summer.
+      if (flowerMesh) flowerMesh.visible = s.name === "spring" || s.name === "summer";
     },
   };
 }

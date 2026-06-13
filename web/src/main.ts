@@ -12,6 +12,7 @@ import { buildLamps } from "./lamps";
 import { Minimap } from "./minimap";
 import { buildStaticColliders, Player } from "./player";
 import { buildRoads } from "./roads";
+import { SEASONS } from "./season";
 import { DayNight } from "./sky";
 import { Terrain } from "./terrain";
 import type { WorldData } from "./types";
@@ -96,7 +97,7 @@ async function init(): Promise<void> {
   if (params.has("pitch")) player.pitch = parseFloat(params.get("pitch")!);
 
   // --- Post + HUD ---------------------------------------------------------------
-  const composer = createComposer(renderer, scene, camera);
+  const { composer, setGrade } = createComposer(renderer, scene, camera, dayNight.sunMesh);
   const hud = new Hud(world.name);
   const minimap = new Minimap(world.lat, world.lon);
 
@@ -107,16 +108,17 @@ async function init(): Promise<void> {
   const weatherParam = params.get("weather");
   if (weatherParam === "rain" || weatherParam === "snow") weather.set(weatherParam, true);
 
-  // Seasons drive only the sun for now (nature stays summer-green).
-  // Representative days: equinox-ish spring/autumn, solstice summer/winter.
-  const SEASONS = [
-    { name: "summer", doy: 172 },
-    { name: "autumn", doy: 288 },
-    { name: "winter", doy: 355 },
-    { name: "spring", doy: 105 },
-  ];
+  // Season drives the sun (solar declination) AND nature: foliage color,
+  // ground/canopy snow, and pond ice all repaint via applySeason().
   let seasonIdx = Math.max(0, SEASONS.findIndex((s) => s.name === params.get("season")));
-  dayNight.dayOfYear = SEASONS[seasonIdx].doy;
+  const applySeason = (): void => {
+    const s = SEASONS[seasonIdx];
+    dayNight.dayOfYear = s.dayOfYear;
+    terrain.setSeason(s);
+    vegetation.setSeason(s);
+    water.setSeason(s);
+  };
+  applySeason();
   const status = () => hud.setStatus(weather.kind, timeSpeed, timePaused, SEASONS[seasonIdx].name);
 
   window.addEventListener("keydown", (e) => {
@@ -127,7 +129,7 @@ async function init(): Promise<void> {
         break;
       case "KeyN":
         seasonIdx = (seasonIdx + 1) % SEASONS.length;
-        dayNight.dayOfYear = SEASONS[seasonIdx].doy;
+        applySeason();
         status();
         break;
       case "KeyP":
@@ -160,6 +162,7 @@ async function init(): Promise<void> {
   let accumulator = 0;
   let last = performance.now();
   let elapsed = 0;
+  const sunTravelView = new THREE.Vector3(); // sun→scene direction, view space
 
   renderer.setAnimationLoop(() => {
     const now = performance.now();
@@ -179,15 +182,20 @@ async function init(): Promise<void> {
       hours = (hours + (dt * timeSpeed) / 3600) % 24;
     }
 
-    dayNight.update(hours, player.position, weather.overcast);
+    dayNight.update(hours, player.position, weather.overcast, elapsed);
     lamps.update(player.position, dayNight.nightFactor);
     weather.update(dt, elapsed, camera.position);
     vegetation.update(elapsed);
+    // Leaf backlight: sun travel direction (sun→scene) in view space.
+    camera.updateMatrixWorld();
+    sunTravelView.copy(dayNight.sunDirection).negate().transformDirection(camera.matrixWorldInverse);
+    vegetation.setSun(sunTravelView, dayNight.sun.color, dayNight.dayFactor);
     water.update(elapsed);
 
     hud.setTime(hours);
     hud.tickFps(now);
     minimap.update(player.position, player.yaw, now);
+    setGrade(dayNight.gradeWarmth);
     composer.render(dt);
   });
 

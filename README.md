@@ -35,7 +35,7 @@ cd tools && .venv/bin/python extract_world.py --lat 52.48 --lon 17.21 --size 600
 | C | cycle weather (clear → rain → snow) |
 | P, `[` `]` | pause time, halve/double time speed |
 | 1–4 | jump to morning / noon / dusk / night |
-| N | cycle season (sun path only: summer → autumn → winter → spring) |
+| N | cycle season — sun path, foliage, snow & pond ice (summer → autumn → winter → spring) |
 | M | minimap zoom (close → mid → far → hidden) |
 
 Debug URL params: `?x=…&z=…&yaw=…&hours=…&weather=rain`.
@@ -54,13 +54,18 @@ web/ (Vite + TS + Three.js + Rapier)
   buildings.ts   walls from footprints, OBB-fitted gable/hip/pyramid roofs,
                  instanced windows (lit/unlit) + doors, collision soup
   roads.ts       draped ribbons w/ miter joints, asphalt/gravel, markings
-  vegetation.ts  instanced forest (60% conifer), grass tufts, wind shader
-  water.ts       carved ponds + stream ribbons, scrolling normal map
-  sky.ts         sun/moon/stars, PMREM env from sky, fog, exposure
+  vegetation.ts  instanced trees (conifer/deciduous/birch + saplings) with
+                 leaf-card crowns, wind + snow + sun-backlight shaders;
+                 grass tufts; spring/summer wildflowers
+  water.ts       carved ponds + stream ribbons, scrolling normal map, winter ice
+  sky.ts         sun/moon/stars, PMREM env, fog, exposure, drifting clouds,
+                 dawn ground mist, sun disc (god-rays source)
+  season.ts      per-season appearance (snow, foliage, grass, ice) — N cycles it
   lamps.ts       street lamps (OSM or procedural), PointLight pool
   weather.ts     rain/snow particles, overcast factor
   player.ts      Rapier kinematic character controller (capsule)
-  effects.ts     N8AO + SMAA + bloom + vignette + ACES (pmndrs postprocessing)
+  effects.ts     N8AO + SMAA + god rays + bloom + time-of-day color grade +
+                 vignette + ACES (pmndrs postprocessing)
   minimap.ts     north-up UMP tile minimap with position + view cone
 ```
 

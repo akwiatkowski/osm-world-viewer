@@ -57,3 +57,71 @@
 - **Consequences**: walkable channels (collider follows the carve); riverside
   `natural=water` polygons spanning sloped banks still flood to their lowest
   vertex — pre-existing pond behavior, noted for later.
+
+## ADR-7: seasonal nature via runtime uniforms + material.color, not rebuild (2026-06-13)
+- **Context**: the N key cycled the season for the sun (declination) only;
+  nature stayed summer-green. Vegetation/terrain geometry is built once at
+  load, but seasons must switch live on a key press.
+- **Decision**: a single `season.ts` maps each season to appearance params
+  (snow 0..1, ground tint, deciduous color, grass color, grass-hidden).
+  terrain/vegetation/water expose `setSeason()` that only touches a shared
+  `uSnow` uniform and `material.color` — instant, allocation-free. Per-instance
+  canopy/grass colors became near-white brightness jitter that *multiplies*
+  over the season `material.color`, so one color swap recolors every instance.
+  Snow is a fragment mix toward cool-white: uniform on the flat lowland ground,
+  masked by object-space `normal.y` on canopies (trees only spin about Y, so
+  local up ≈ world up). Conifers stay evergreen; ponds freeze (ADR-shared with
+  water material tweaks). Deciduous winter canopies go bare-brown under snow.
+- **Alternatives**: rebuild meshes on season change (multi-ms hitch, more code);
+  absolute per-instance colors recomputed each switch (loses the one-swap win).
+- **Consequences**: season switch is one uniform + a few `Color.copy` calls.
+  Per-instance hue diversity is reduced to brightness + a faint warm/cool skew
+  (acceptable — brightness variation dominates the look).
+
+## ADR-8: sloped water bodies carve relative + drape, flat ponds stay leveled (2026-06-13)
+- **Context**: `carveWaterBed` flooded every `natural=water` polygon to its
+  lowest ring vertex. On a riverside polygon spanning a sloped bank that drowns
+  the high side and gouges a flat trench (the ADR-6 follow-up note).
+- **Decision**: measure the ring-vertex height spread. ≤ 2.5 m → flat pond
+  (unchanged: carve toward one bed level, return that level). > 2.5 m → sloped:
+  subtract a falloff-scaled depth from *local* grade (channel follows the slope)
+  and return `null`; water.ts then drapes the surface per-vertex on the terrain
+  (heightAt + 0.2 m) instead of a single flat cap.
+- **Alternatives**: always relative-carve (breaks the flat-pond reflection look);
+  triangulate an interior height field (overkill for SRTM-coarse data).
+- **Consequences**: `waterLevels` is now `(number|null)[]`; null = drape.
+  Verified on the Margoninka tile (7.7 m spread → sloped) and the flat Gorzkie
+  Pole ponds (regression).
+
+## ADR-9: leafy canopies from alpha cards + 3 species, recolored by material (2026-06-13)
+- **Context**: canopies were solid flat-shaded icosphere/cone blobs in a single
+  color — uniform and obviously fake. "More natural trees" was the goal.
+- **Decision**: deciduous/birch crowns are now clusters of small quads scattered
+  through an ellipsoid (leafyCanopyGeometry), each facing radially outward and
+  carrying one alpha-tested foliage card; overlapping cards give a ragged leafy
+  silhouette. Three species (conifer cones kept, deciduous, slender pale birch)
+  plus ~12% saplings. Foliage hue lives on leafMat.color (season swap recolors
+  all instances); per-instance color is near-white brightness/warmth jitter.
+  A MeshDepthMaterial carrying the same alpha cutout gives dappled shadows.
+- **Alternatives**: camera-facing billboards (popping when turning; the static
+  crossed-card cluster reads fine for a walker); keeping solids (rejected — flat).
+- **Consequences**: more canopy triangles (one shared geometry per species, still
+  instanced), alpha-test overdraw. Birch crowns are deliberately sparse/airy.
+
+## ADR-10: atmosphere as flat sheets + a postprocessing grade, not volumetrics (2026-06-13)
+- **Context**: wanted clouds, ground mist, sun shafts and a time-of-day mood
+  without a volumetric renderer or big perf cost on a MacBook.
+- **Decision**: clouds = one high fbm-textured plane following the player, HDR
+  luminance so fair-weather puffs tonemap brighter than the sky and overcast
+  pulls them to storm-grey; mist = a low fbm sheet (y≈0.9) whose opacity peaks
+  in the dawn/dusk sun-elevation band; god rays = pmndrs GodRaysEffect off a
+  bright sun-disc mesh added to DayNight; color grade = a custom postprocessing
+  Effect (warm↔cool by DayNight.gradeWarmth) before ACES. Leaf backlight is a
+  cheap view-space transmission term, not subsurface scattering.
+- **Alternatives**: volumetric clouds/fog (too heavy); raymarched god rays
+  (GodRaysEffect is screen-space and cheap); per-vertex fog (the grade pass is
+  global and one line to drive).
+- **Consequences**: clouds read best at horizon/golden/overcast and are subtle
+  at clear-noon zenith (white-on-bright-sky) — accepted. Looking straight into a
+  low sun is intentionally dazzling (bloom + god rays). Sky.update() now takes
+  an elapsed-time arg for drift.

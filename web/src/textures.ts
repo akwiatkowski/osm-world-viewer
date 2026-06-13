@@ -339,6 +339,79 @@ export function grassBladeTexture(): THREE.Texture {
 }
 
 /**
+ * Foliage card — an alpha-tested cluster of small leaves on a transparent
+ * background, drawn near-white so per-instance/material color tints it to any
+ * season. Many of these crossed cards stacked in an ellipsoid read as a leafy
+ * canopy with a broken, natural silhouette (vs. a solid painted blob).
+ */
+export function foliageTexture(): THREE.Texture {
+  const size = 128;
+  const rng = makeRng(1212);
+  const [canvas, ctx] = makeCanvas(size);
+  ctx.clearRect(0, 0, size, size);
+  const cx = size / 2;
+  const cy = size / 2;
+  // One leaf: a small rotated ellipse. Denser toward the center (r biased
+  // low) so edges stay ragged and the card alpha-clips into leaf shapes.
+  const leaf = (lx: number, ly: number, r: number, g: number, b: number, a: number, scale: number, rot: number): void => {
+    ctx.save();
+    ctx.translate(lx, ly);
+    ctx.rotate(rot);
+    ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${a})`;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 7 * scale, 3.2 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  };
+  for (let i = 0; i < 90; i++) {
+    const ang = rng() * Math.PI * 2;
+    const rad = Math.pow(rng(), 0.55) * size * 0.5; // center-biased
+    const lx = cx + Math.cos(ang) * rad;
+    const ly = cy + Math.sin(ang) * rad;
+    // Near-white green with brightness jitter; a few darker leaves add depth.
+    const dark = rng() < 0.3;
+    const v = dark ? 0.55 + rng() * 0.2 : 0.85 + rng() * 0.15;
+    leaf(lx, ly, Math.round(210 * v), Math.round(235 * v), Math.round(180 * v), 0.92, 0.7 + rng() * 0.8, rng() * Math.PI);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/**
+ * Wildflower card — a small five-petal bloom on transparent background, drawn
+ * near-white so a per-instance color tints it to any wildflower hue.
+ */
+export function flowerTexture(): THREE.Texture {
+  const size = 64;
+  const [canvas, ctx] = makeCanvas(size);
+  ctx.clearRect(0, 0, size, size);
+  const cx = size / 2;
+  const cy = size * 0.42;
+  // Five petals radiating from the center.
+  ctx.fillStyle = "rgba(255, 255, 255, 0.96)";
+  for (let p = 0; p < 5; p++) {
+    const a = (p / 5) * Math.PI * 2 - Math.PI / 2;
+    ctx.save();
+    ctx.translate(cx + Math.cos(a) * 11, cy + Math.sin(a) * 11);
+    ctx.rotate(a);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 10, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+  // Warm center.
+  ctx.fillStyle = "rgba(255, 226, 130, 1)";
+  ctx.beginPath();
+  ctx.arc(cx, cy, 6, 0, Math.PI * 2);
+  ctx.fill();
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
  * Tileable water normal map: sum of a few sine waves baked into RGB.
  * Two copies scroll against each other at runtime for moving ripples.
  */
@@ -368,6 +441,101 @@ export function waterNormalTexture(): THREE.Texture {
   tex.wrapT = THREE.RepeatWrapping;
   // Normal maps are linear data, not sRGB.
   tex.colorSpace = THREE.NoColorSpace;
+  return tex;
+}
+
+/**
+ * Tileable fractal (value-noise fbm) field in [0,1]. Each octave samples a
+ * random lattice whose period equals its frequency, so wrap-around sampling
+ * keeps every octave — and the sum — seamlessly tileable.
+ */
+function tileableFbm(size: number, seed: number, octaves: number, baseFreq: number): Float32Array {
+  const out = new Float32Array(size * size);
+  const rng = makeRng(seed);
+  let amp = 1;
+  let ampSum = 0;
+  for (let o = 0; o < octaves; o++) {
+    const freq = baseFreq * (1 << o);
+    // Random lattice value grid for this octave (freq×freq, wrapped).
+    const grid = new Float32Array(freq * freq);
+    for (let i = 0; i < grid.length; i++) grid[i] = rng();
+    const at = (gx: number, gy: number) => grid[((gy % freq) + freq) % freq * freq + (((gx % freq) + freq) % freq)];
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const fx = (x / size) * freq;
+        const fy = (y / size) * freq;
+        const x0 = Math.floor(fx);
+        const y0 = Math.floor(fy);
+        const tx = fx - x0;
+        const ty = fy - y0;
+        // Smoothstep weights for value-noise interpolation.
+        const sx = tx * tx * (3 - 2 * tx);
+        const sy = ty * ty * (3 - 2 * ty);
+        const v00 = at(x0, y0);
+        const v10 = at(x0 + 1, y0);
+        const v01 = at(x0, y0 + 1);
+        const v11 = at(x0 + 1, y0 + 1);
+        const top = v00 + (v10 - v00) * sx;
+        const bot = v01 + (v11 - v01) * sx;
+        out[y * size + x] += (top + (bot - top) * sy) * amp;
+      }
+    }
+    ampSum += amp;
+    amp *= 0.5;
+  }
+  for (let i = 0; i < out.length; i++) out[i] /= ampSum;
+  return out;
+}
+
+/**
+ * Cloud sheet: white with an fbm-driven alpha so gaps of clear sky show
+ * through. Mapped onto a high overhead plane that scrolls slowly.
+ */
+export function cloudTexture(): THREE.Texture {
+  const size = 256;
+  const f = tileableFbm(size, 4242, 5, 5);
+  const [canvas, ctx] = makeCanvas(size);
+  const img = ctx.createImageData(size, size);
+  const d = img.data;
+  for (let i = 0; i < f.length; i++) {
+    // Cloudy where noise is high; a tighter shoulder gives defined puffs that
+    // read against a bright sky, while still feathering at the edges.
+    const a = Math.max(0, Math.min(1, (f[i] - 0.46) / 0.26));
+    const j = i * 4;
+    d[j] = 255;
+    d[j + 1] = 255;
+    d[j + 2] = 255;
+    d[j + 3] = Math.round(a * a * 255);
+  }
+  ctx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/** Ground mist sheet: wispier, lower-frequency, fainter than clouds. */
+export function mistTexture(): THREE.Texture {
+  const size = 256;
+  const f = tileableFbm(size, 909090, 4, 3);
+  const [canvas, ctx] = makeCanvas(size);
+  const img = ctx.createImageData(size, size);
+  const d = img.data;
+  for (let i = 0; i < f.length; i++) {
+    const a = Math.max(0, Math.min(1, (f[i] - 0.42) / 0.45));
+    const j = i * 4;
+    d[j] = 244;
+    d[j + 1] = 248;
+    d[j + 2] = 252;
+    d[j + 3] = Math.round(a * 200);
+  }
+  ctx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
 

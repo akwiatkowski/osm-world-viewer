@@ -10,14 +10,22 @@ import * as THREE from "three";
 import type { WorldData } from "./types";
 import { buildRibbon } from "./geometry";
 import { densifyPath } from "./roads";
+import type { SeasonAppearance } from "./season";
 import { waterNormalTexture } from "./textures";
 
 export interface WaterResult {
   group: THREE.Group;
   update(time: number): void;
+  setSeason(s: SeasonAppearance): void;
 }
 
-export function buildWater(world: WorldData, terrain: { heightAt(x: number, z: number): number; waterLevels: number[] }): WaterResult {
+/** How far the draped surface of a sloped/riverside body sits above its bed. */
+const DRAPED_SURFACE_ABOVE_BED = 0.2;
+
+export function buildWater(
+  world: WorldData,
+  terrain: { heightAt(x: number, z: number): number; waterLevels: (number | null)[] },
+): WaterResult {
   const group = new THREE.Group();
   group.name = "water";
 
@@ -33,15 +41,19 @@ export function buildWater(world: WorldData, terrain: { heightAt(x: number, z: n
     envMapIntensity: 1.6,
   });
 
-  // Ponds: flat triangulated caps at the carved water level.
+  // Ponds: flat caps at the carved level. Sloped/riverside bodies (level ===
+  // null) drape: each vertex rides a fixed offset above the carved bed so the
+  // surface follows the bank downhill instead of flooding to one level.
   world.water.forEach((poly, i) => {
-    const level = terrain.waterLevels[i] ?? 0;
+    const level = terrain.waterLevels[i];
+    const draped = level == null;
     const contour = poly.map(([x, z]) => new THREE.Vector2(x, z));
     const tris = THREE.ShapeUtils.triangulateShape(contour, []);
     const positions: number[] = [];
     const uvs: number[] = [];
     for (const [x, z] of poly) {
-      positions.push(x, level, z);
+      const y = draped ? terrain.heightAt(x, z) + DRAPED_SURFACE_ABOVE_BED : level;
+      positions.push(x, y, z);
       uvs.push(x / 12, z / 12);
     }
     const indices: number[] = [];
@@ -88,12 +100,28 @@ export function buildWater(world: WorldData, terrain: { heightAt(x: number, z: n
     group.add(new THREE.Mesh(geo, material));
   }
 
+  const openColor = new THREE.Color(0x1e3a42);
+  const iceColor = new THREE.Color(0xafc4cc);
+
   return {
     group,
     update(time: number) {
       // Two opposing scroll directions would need two maps; offsetting one
       // map diagonally with a slight rotation wobble reads almost the same.
       normalMap.offset.set(time * 0.015, time * 0.011);
+    },
+    /**
+     * Winter freezes the surface: it pales toward ice, flattens (the normal
+     * map ripple fades), goes rough and nearly opaque, and stops mirroring
+     * the sky. `s.snow` doubles as the freeze fraction.
+     */
+    setSeason(s: SeasonAppearance) {
+      const f = s.snow;
+      material.color.lerpColors(openColor, iceColor, f);
+      material.roughness = 0.08 + 0.5 * f;
+      material.opacity = 0.88 + 0.1 * f;
+      material.envMapIntensity = 1.6 * (1 - 0.7 * f);
+      material.normalScale.set(0.35 * (1 - f), 0.35 * (1 - f));
     },
   };
 }

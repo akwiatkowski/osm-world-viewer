@@ -11,6 +11,8 @@ const WALK_SPEED = 4.0; // m/s — brisk walk
 const RUN_SPEED = 8.0;
 const JUMP_SPEED = 5.0; // ~1.3 m jump apex
 const GRAVITY = 9.81;
+const FLY_SPEED = 14.0; // m/s — free noclip flight
+const FLY_FAST = 45.0; // Shift: cross the whole tile quickly
 const EYE_HEIGHT = 0.65; // above capsule center (capsule total ~1.8 m)
 const CAPSULE_HALF = 0.55;
 const CAPSULE_RADIUS = 0.35;
@@ -20,6 +22,8 @@ export class Player {
   /** Public so debug URL params can set an initial view direction. */
   yaw = 0;
   pitch = 0;
+  /** Free-fly (noclip) toggle — F. Public so the HUD can show the mode. */
+  flying = false;
   private vy = 0;
   private readonly keys = new Set<string>();
   private readonly body: RAPIER.RigidBody;
@@ -48,6 +52,8 @@ export class Player {
 
     window.addEventListener("keydown", (e) => {
       if (e.code === "Space") e.preventDefault();
+      // Edge-triggered toggle (ignore auto-repeat while held).
+      if (e.code === "KeyF" && !e.repeat) this.flying = !this.flying;
       this.keys.add(e.code);
     });
     window.addEventListener("keyup", (e) => this.keys.delete(e.code));
@@ -62,6 +68,10 @@ export class Player {
 
   /** Fixed-timestep physics update; call from the accumulator loop. */
   step(dt: number): void {
+    if (this.flying) {
+      this.flyStep(dt);
+      return;
+    }
     // Move intent in camera-yaw space.
     let mx = 0;
     let mz = 0;
@@ -104,6 +114,44 @@ export class Player {
 
     const nt = this.body.translation();
     this.position.set(nt.x, nt.y, nt.z);
+  }
+
+  /**
+   * Free-fly: move along the full look direction (W/S), strafe (A/D), and
+   * vertical (Space up / Ctrl down), Shift to go fast. No gravity or
+   * collision — fly through anything. The kinematic body is dragged along so
+   * dropping back to walk mode resumes from wherever you stopped.
+   */
+  private flyStep(dt: number): void {
+    let fwd = 0;
+    let strafe = 0;
+    let vert = 0;
+    if (this.keys.has("KeyW") || this.keys.has("ArrowUp")) fwd += 1;
+    if (this.keys.has("KeyS") || this.keys.has("ArrowDown")) fwd -= 1;
+    if (this.keys.has("KeyD") || this.keys.has("ArrowRight")) strafe += 1;
+    if (this.keys.has("KeyA") || this.keys.has("ArrowLeft")) strafe -= 1;
+    if (this.keys.has("Space")) vert += 1;
+    if (this.keys.has("ControlLeft") || this.keys.has("ControlRight")) vert -= 1;
+
+    const cp = Math.cos(this.pitch);
+    const sp = Math.sin(this.pitch);
+    const sy = Math.sin(this.yaw);
+    const cy = Math.cos(this.yaw);
+    // Camera forward (-Z at yaw=pitch=0) and horizontal right vectors.
+    let vx = -sy * cp * fwd + cy * strafe;
+    let vy = sp * fwd + vert;
+    let vz = -cy * cp * fwd - sy * strafe;
+    const len = Math.hypot(vx, vy, vz);
+    if (len > 0) {
+      const speed = (this.keys.has("ShiftLeft") || this.keys.has("ShiftRight") ? FLY_FAST : FLY_SPEED) * dt;
+      this.position.x += (vx / len) * speed;
+      this.position.y += (vy / len) * speed;
+      this.position.z += (vz / len) * speed;
+    }
+    this.vy = 0; // no momentum carried into walk mode
+
+    this.body.setNextKinematicTranslation({ x: this.position.x, y: this.position.y, z: this.position.z });
+    this.physics.step();
   }
 
   /** Per-frame camera sync (cheap; physics may run at a different rate). */

@@ -119,7 +119,7 @@ async function init(): Promise<void> {
     water.setSeason(s);
   };
   applySeason();
-  const status = () => hud.setStatus(weather.kind, timeSpeed, timePaused, SEASONS[seasonIdx].name);
+  const status = () => hud.setStatus(weather.kind, timeSpeed, timePaused, SEASONS[seasonIdx].name, player.flying);
 
   window.addEventListener("keydown", (e) => {
     switch (e.code) {
@@ -130,6 +130,9 @@ async function init(): Promise<void> {
       case "KeyN":
         seasonIdx = (seasonIdx + 1) % SEASONS.length;
         applySeason();
+        status();
+        break;
+      case "KeyF": // fly toggle handled in Player; refresh the HUD indicator
         status();
         break;
       case "KeyP":

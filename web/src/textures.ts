@@ -353,6 +353,110 @@ export function grassBladeTexture(): THREE.Texture {
 }
 
 /**
+ * Tree bark — vertical wandering furrows. The albedo carries the brown; the
+ * matching normal map (built from the same height field via the ADR-5
+ * central-difference pipeline) gives the trunk tactile relief up close. Tuned
+ * for cylinder UVs (0..1), so the repeat is overridden to wrap a few times
+ * around and up rather than the meter-based scaling toTexture assumes.
+ */
+export function barkTexture(): SurfaceMaps {
+  const size = 128;
+  const rng = makeRng(4242);
+  const [canvas, ctx] = makeCanvas(size);
+  const [hCanvas, hctx] = makeCanvas(size);
+  // Base brown albedo; mid-grey height (furrows carve below it).
+  ctx.fillStyle = "#6b4f34";
+  ctx.fillRect(0, 0, size, size);
+  hctx.fillStyle = "#888888";
+  hctx.fillRect(0, 0, size, size);
+  // Vertical furrows: dark grooves between the lighter ridges. Each wanders
+  // slightly down the trunk so the bark doesn't read as straight pinstripes.
+  const furrows = 13;
+  ctx.lineCap = "round";
+  hctx.lineCap = "round";
+  for (let f = 0; f < furrows; f++) {
+    const w = 2 + rng() * 4;
+    let px = (f / furrows) * size + (rng() - 0.5) * 6;
+    ctx.strokeStyle = `rgba(38, 26, 16, ${0.35 + rng() * 0.35})`;
+    hctx.strokeStyle = "rgba(35, 35, 35, 1)"; // dark = recessed groove
+    ctx.lineWidth = w;
+    hctx.lineWidth = w;
+    ctx.beginPath();
+    hctx.beginPath();
+    ctx.moveTo(px, 0);
+    hctx.moveTo(px, 0);
+    for (let y = 8; y <= size; y += 8) {
+      px += (rng() - 0.5) * 4;
+      ctx.lineTo(px, y);
+      hctx.lineTo(px, y);
+    }
+    ctx.stroke();
+    hctx.stroke();
+  }
+  addNoise(ctx, size, 0.07, rng);
+  addNoise(hctx, size, 0.05, rng);
+  const map = toTexture(canvas, 1);
+  const normalMap = heightToNormalTexture(hCanvas, 3, 1);
+  // Wrap ~3× around the trunk, ~2× up its height (cylinder UVs are 0..1).
+  map.repeat.set(3, 2);
+  normalMap.repeat.set(3, 2);
+  return { map, normalMap };
+}
+
+/**
+ * Conifer needle frond — a spray of fine dark-green needles on a transparent
+ * background, alpha-tested. Many of these cards layered over the cone make an
+ * evergreen read as needled foliage instead of a smooth plastic cone.
+ */
+export function needleTexture(): THREE.Texture {
+  const size = 128;
+  const rng = makeRng(515);
+  const [canvas, ctx] = makeCanvas(size);
+  ctx.clearRect(0, 0, size, size);
+  ctx.lineCap = "round";
+  // A handful of drooping sprigs; each sprig is a central twig with short
+  // paired needles fanning off it (herringbone), splaying downward + outward.
+  const sprigs = 7;
+  for (let s = 0; s < sprigs; s++) {
+    const baseX = size * (0.15 + rng() * 0.7);
+    const baseY = size * (0.02 + rng() * 0.15);
+    const lean = (rng() - 0.5) * 0.9; // sideways splay
+    const len = size * (0.55 + rng() * 0.4);
+    const steps = 10;
+    let tx = baseX;
+    let ty = baseY;
+    for (let i = 0; i < steps; i++) {
+      const t = i / steps;
+      const nx = baseX + lean * len * t;
+      const ny = baseY + len * t;
+      const g = 90 + rng() * 70;
+      ctx.strokeStyle = `rgb(${Math.round(g * 0.45)}, ${Math.round(g)}, ${Math.round(g * 0.5)})`;
+      // Twig segment.
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(tx, ty);
+      ctx.lineTo(nx, ny);
+      ctx.stroke();
+      // Paired needles off this node.
+      const nl = (size * 0.12) * (1 - t * 0.5);
+      ctx.lineWidth = 1.1;
+      for (const dir of [-1, 1]) {
+        ctx.beginPath();
+        ctx.moveTo(nx, ny);
+        ctx.lineTo(nx + dir * nl, ny + nl * 0.7);
+        ctx.stroke();
+      }
+      tx = nx;
+      ty = ny;
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+/**
  * Foliage card — an alpha-tested cluster of small leaves on a transparent
  * background, drawn near-white so per-instance/material color tints it to any
  * season. Many of these crossed cards stacked in an ellipsoid read as a leafy

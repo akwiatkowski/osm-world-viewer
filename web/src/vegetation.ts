@@ -8,17 +8,23 @@ import * as THREE from "three";
 import type { Vec2, WorldData } from "./types";
 import { distSqToSegment, makeRng, pointInPolygon, polygonBounds, scatterInPolygon } from "./geometry";
 import type { SeasonAppearance } from "./season";
-import { blossomTexture, flowerTexture, foliageTexture, grassBladeTexture, particleTexture } from "./textures";
+import { barkTexture, blossomTexture, flowerTexture, foliageTexture, grassBladeTexture, needleTexture, particleTexture } from "./textures";
 
 // Sized for the 1 km default tile (1 km² of mostly-open ground). Grass at
 // 2.4 m spacing yields ~150k candidates over a full tile, so MAX_GRASS must
 // clear that or the fill loop stops partway and leaves the north half bald.
 // These are the main GPU-load knobs — back them off (or widen grass spacing)
 // if a denser tile stutters on lower-end hardware.
-const MAX_TREES = 9000;
+// MAX_TREES bumped 9000→14000 with the denser FOREST_SPACING below now that
+// the M4 Pro FPS headroom is confirmed; the canopy distance LOD (aDetail tiers)
+// keeps the extra trees cheap at range. Back both off in tandem if a heavier
+// tile stutters.
+const MAX_TREES = 14000;
 const MAX_GRASS = 160000;
 const MAX_FLOWERS = 24000;
 const MAX_LEAVES = 24000;
+/** Forest scatter spacing (m) — tighter than the old 4.5 for fuller stands. */
+const FOREST_SPACING = 3.6;
 
 /** Wildflower palette (Polish meadow): white daisy, yellow, poppy red, cornflower blue. */
 const FLOWER_COLORS = [0xffffff, 0xf6d743, 0xd94b3a, 0x6f8fd8];
@@ -44,11 +50,17 @@ interface VegUniforms {
 }
 
 /**
- * Beyond this distance (m) a canopy drops its inner leaf cards (aDetail==1),
- * keeping only the outer silhouette shell — far fewer alpha-tested fragments
- * for distant trees, with the shape preserved. Past the fog this is subtle.
+ * Canopy distance-LOD has three tiers, encoded per-card in the aDetail attr:
+ *   0 = silhouette shell — always drawn (defines the crown outline).
+ *   1 = inner core fill  — drawn within CANOPY_LOD_DIST (collapsed beyond).
+ *   2 = near-dense fill  — drawn only within NEAR_DETAIL_DIST; this is the
+ *       extra close-up density that makes a crown read full and opaque (not
+ *       see-through) when you walk up to it, with no cost at range.
+ * Collapsed cards become a degenerate point (not rasterized), so the saving is
+ * in fragments, not vertices. Past the fog the transitions are subtle.
  */
 const CANOPY_LOD_DIST = 110;
+const NEAR_DETAIL_DIST = 48;
 
 export interface VegetationResult {
   group: THREE.Group;
@@ -125,10 +137,14 @@ function addVegShader(
           transformed.z += uWindDir.y * along + perp.y * side;
         }${lod ? `
         {
-          // Distance LOD: collapse inner canopy cards to a point (degenerate,
-          // not rasterized) once the tree is far — keeps the silhouette shell.
+          // Distance LOD: collapse fill cards to a point (degenerate, not
+          // rasterized) by tier as the tree recedes — keeps the silhouette
+          // shell (aDetail 0) at all ranges. Near-dense cards (aDetail 2) drop
+          // first, then the inner core (aDetail 1).
           vec4 iwp = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
-          if (aDetail > 0.5 && distance(iwp.xyz, uCamPos) > ${CANOPY_LOD_DIST.toFixed(1)}) {
+          float camDist = distance(iwp.xyz, uCamPos);
+          if ((aDetail > 1.5 && camDist > ${NEAR_DETAIL_DIST.toFixed(1)}) ||
+              (aDetail > 0.5 && camDist > ${CANOPY_LOD_DIST.toFixed(1)})) {
             transformed = vec3(0.0);
           }
         }` : ""}`,
@@ -188,11 +204,12 @@ function leafyCanopyGeometry(
   cards: number,
   cardSize: number,
   baseY: number,
+  nearCards = 0,
 ): THREE.BufferGeometry {
   const positions: number[] = [];
   const normals: number[] = [];
   const uvs: number[] = [];
-  const detail: number[] = []; // 1 = inner card (LOD-collapsible), 0 = silhouette
+  const detail: number[] = []; // 2 = near-only, 1 = inner core, 0 = silhouette
   const indices: number[] = [];
   const n = new THREE.Vector3();
   const tan = new THREE.Vector3();
@@ -200,7 +217,12 @@ function leafyCanopyGeometry(
   const up = new THREE.Vector3(0, 1, 0);
   const cornerY = baseY + ry; // raise the cluster so it rests atop the trunk
   let vbase = 0;
-  for (let k = 0; k < cards; k++) {
+  // First `cards` are the base crown (shell + inner core); the next
+  // `nearCards` are extra near-only fill scattered through the whole ellipsoid
+  // to close up the silhouette when the camera is close.
+  const total = cards + nearCards;
+  for (let k = 0; k < total; k++) {
+    const isNear = k >= cards;
     // Uniform-ish point inside the unit ball, scaled to the ellipsoid.
     let px = 0;
     let py = 0;
@@ -213,7 +235,7 @@ function leafyCanopyGeometry(
     // Normalized radius within the ellipsoid (0 center … 1 surface). Cards in
     // the inner core are interior fill the silhouette doesn't need at range.
     const radiusFrac = Math.sqrt(px * px + py * py + pz * pz);
-    const isInner = radiusFrac < 0.75 ? 1 : 0;
+    const tier = isNear ? 2 : radiusFrac < 0.75 ? 1 : 0;
     px *= rx;
     py *= ry;
     pz *= rx;
@@ -240,7 +262,7 @@ function leafyCanopyGeometry(
       normals.push(n.x, n.y, n.z);
     }
     uvs.push(0, 0, 1, 0, 1, 1, 0, 1);
-    detail.push(isInner, isInner, isInner, isInner);
+    detail.push(tier, tier, tier, tier);
     indices.push(vbase, vbase + 1, vbase + 2, vbase, vbase + 2, vbase + 3);
     vbase += 4;
   }
@@ -256,18 +278,17 @@ function leafyCanopyGeometry(
 /** Deciduous: stubby trunk + a broad leafy crown. */
 function deciduousGeometry(rng: () => number): { trunk: THREE.BufferGeometry; canopy: THREE.BufferGeometry } {
   const trunkH = 2.2;
-  const trunk = new THREE.CylinderGeometry(0.14, 0.22, trunkH, 6);
-  trunk.translate(0, trunkH / 2, 0);
-  const canopy = leafyCanopyGeometry(rng, 1.9, 1.5, 16, 1.2, trunkH);
+  const trunk = trunkWithBranches(rng, trunkH, 0.14, 0.22, 3);
+  // 16 base crown cards + 16 near-only fill (drops beyond NEAR_DETAIL_DIST).
+  const canopy = leafyCanopyGeometry(rng, 1.9, 1.5, 16, 1.2, trunkH, 16);
   return { trunk, canopy };
 }
 
 /** Birch: tall slender pale trunk + a small, sparse, lighter crown. */
 function birchGeometry(rng: () => number): { trunk: THREE.BufferGeometry; canopy: THREE.BufferGeometry } {
   const trunkH = 3.2;
-  const trunk = new THREE.CylinderGeometry(0.08, 0.13, trunkH, 6);
-  trunk.translate(0, trunkH / 2, 0);
-  const canopy = leafyCanopyGeometry(rng, 1.25, 1.7, 11, 0.95, trunkH);
+  const trunk = trunkWithBranches(rng, trunkH, 0.08, 0.13, 2);
+  const canopy = leafyCanopyGeometry(rng, 1.25, 1.7, 11, 0.95, trunkH, 9);
   return { trunk, canopy };
 }
 
@@ -307,6 +328,66 @@ function mergeGeoms(geoms: THREE.BufferGeometry[]): THREE.BufferGeometry {
   out.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
   out.setIndex(indices);
   return out;
+}
+
+/** Merge geometries keeping position, normal AND uv (trunks need bark UVs). */
+function mergeWithUV(geoms: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  for (const g of geoms) {
+    const ng = g.index ? g.toNonIndexed() : g;
+    const p = ng.getAttribute("position");
+    const nAttr = ng.getAttribute("normal");
+    const uvAttr = ng.getAttribute("uv");
+    const offset = positions.length / 3;
+    for (let i = 0; i < p.count; i++) {
+      positions.push(p.getX(i), p.getY(i), p.getZ(i));
+      normals.push(nAttr.getX(i), nAttr.getY(i), nAttr.getZ(i));
+      uvs.push(uvAttr.getX(i), uvAttr.getY(i));
+      indices.push(offset + i);
+    }
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  out.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  out.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+  out.setIndex(indices);
+  return out;
+}
+
+/**
+ * A trunk cylinder plus a few forking branches angled up-and-out near the top.
+ * Branches give the trunk structure under the crown and ARE the tree in winter
+ * when the deciduous leaf canopy is hidden (#8). Each branch is a thin tapered
+ * cylinder leaned off vertical and spun to a random azimuth, attached partway
+ * up the trunk. UV-preserved so the bark map/normal tiles across all of it.
+ */
+function trunkWithBranches(
+  rng: () => number,
+  trunkH: number,
+  rTop: number,
+  rBot: number,
+  branchCount: number,
+): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const trunk = new THREE.CylinderGeometry(rTop, rBot, trunkH, 6);
+  trunk.translate(0, trunkH / 2, 0);
+  parts.push(trunk);
+  for (let b = 0; b < branchCount; b++) {
+    const len = trunkH * (0.35 + rng() * 0.35);
+    const br = rTop * (0.45 + rng() * 0.35);
+    const branch = new THREE.CylinderGeometry(br * 0.4, br, len, 5);
+    branch.translate(0, len / 2, 0); // base at origin, grows +Y
+    // Lean off vertical (~34°–63°), then spin to a random compass bearing.
+    const lean = 0.6 + rng() * 0.5;
+    branch.applyMatrix4(new THREE.Matrix4().makeRotationZ(lean));
+    branch.applyMatrix4(new THREE.Matrix4().makeRotationY(rng() * Math.PI * 2));
+    branch.translate(0, trunkH * (0.6 + rng() * 0.28), 0); // attach up the trunk
+    parts.push(branch);
+  }
+  return mergeWithUV(parts);
 }
 
 /** Two crossed quads, base at y=0, top at y=1 (scaled per instance). */
@@ -395,7 +476,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
 
   let treeSpots: { x: number; z: number; kind: TreeKind }[] = [];
   for (const forest of world.forests) {
-    for (const [x, z] of scatterInPolygon(forest, 4.5, rng, plantable)) {
+    for (const [x, z] of scatterInPolygon(forest, FOREST_SPACING, rng, plantable)) {
       treeSpots.push({ x, z, kind: forestKind() });
     }
   }
@@ -437,7 +518,16 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   }
   if (treeSpots.length > MAX_TREES) treeSpots = treeSpots.slice(0, MAX_TREES);
 
-  const barkMat = new THREE.MeshStandardMaterial({ color: 0x5e4630, roughness: 1.0 });
+  // Furrowed bark with a matching normal map (albedo carries the brown, so the
+  // material color stays white). Birch keeps its smooth pale bark (no normal) —
+  // real birch is papery, not furrowed.
+  const barkMaps = barkTexture();
+  const barkMat = new THREE.MeshStandardMaterial({
+    map: barkMaps.map,
+    normalMap: barkMaps.normalMap,
+    color: 0xffffff,
+    roughness: 1.0,
+  });
   const birchBarkMat = new THREE.MeshStandardMaterial({ color: 0xd8dad2, roughness: 0.85 });
   // leafMat (deciduous + birch crowns): alpha-tested foliage cards. Its color
   // carries the season hue; per-instance colors are near-white brightness/warmth
@@ -452,16 +542,32 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     roughness: 0.9,
   });
   const needleMat = new THREE.MeshStandardMaterial({ color: 0x2e5230, roughness: 0.9, flatShading: true });
+  // Conifer needle-card foliage layered over the solid cones — alpha-tested
+  // sprigs that give evergreens close-up needle detail instead of plastic cones.
+  const needleMap = needleTexture();
+  const needleCardMat = new THREE.MeshStandardMaterial({
+    map: needleMap,
+    alphaTest: 0.4,
+    side: THREE.DoubleSide,
+    color: 0x33602f,
+    roughness: 0.9,
+  });
   addVegShader(leafMat, uniforms, 0.07, 3.5, true, true, true, true); // leaf-card canopies LOD + per-tree autumn
   addVegShader(needleMat, uniforms, 0.045, 3.0, true, true, false); // solid cones, no card LOD
+  addVegShader(needleCardMat, uniforms, 0.045, 3.0, true, true, true); // needle cards: sway + snow + LOD
 
   // Shadows must honor the leaf alpha or canopies cast solid square blocks —
   // a depth material carrying the same cutout gives dappled shade instead.
   const leafDepthMat = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: foliageMap, alphaTest: 0.45 });
+  const needleCardDepthMat = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: needleMap, alphaTest: 0.4 });
 
   const decid = deciduousGeometry(rng);
   const conif = coniferGeometry();
   const birch = birchGeometry(rng);
+  // Needle-card cluster hugging the conifer cones (reuses the leaf-card builder,
+  // sized narrower/taller to follow the conical body; cones stay as the
+  // structural silhouette underneath). nearCards add close-up density.
+  const coniferNeedleGeo = leafyCanopyGeometry(rng, 1.2, 2.4, 22, 0.85, 2.0, 11);
 
   const treeColliders: number[] = [];
 
@@ -479,6 +585,11 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     out.copy(AUTUMN_RAMP[i]).lerp(AUTUMN_RAMP[i + 1], f - i);
   };
 
+  // Deciduous/birch leaf crowns — collected so setSeason can hide them in
+  // winter (the bare trunk + branches then read as a leafless tree). Conifer
+  // needle foliage is NOT collected: evergreens keep their needles all winter.
+  const leafCanopyMeshes: THREE.InstancedMesh[] = [];
+
   const placeTrees = (
     kind: TreeKind,
     geo: { trunk: THREE.BufferGeometry; canopy: THREE.BufferGeometry },
@@ -486,11 +597,15 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     trunkMat: THREE.MeshStandardMaterial,
     treeH: number,
     leafCanopy: boolean,
+    overlay?: { geo: THREE.BufferGeometry; mat: THREE.Material; depthMat: THREE.Material },
   ): void => {
     const spots = treeSpots.filter((t) => t.kind === kind);
     if (spots.length === 0) return;
     const trunkMesh = new THREE.InstancedMesh(geo.trunk, trunkMat, spots.length);
     const canopyMesh = new THREE.InstancedMesh(geo.canopy, canopyMat, spots.length);
+    // Optional second canopy layer sharing the trunk's transforms — used for
+    // the conifer needle-card foliage layered over the solid cone.
+    const overlayMesh = overlay ? new THREE.InstancedMesh(overlay.geo, overlay.mat, spots.length) : null;
     const m = new THREE.Matrix4();
     const q = new THREE.Quaternion();
     const yAxis = new THREE.Vector3(0, 1, 0);
@@ -508,6 +623,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
       m.compose(v.set(t.x, y, t.z), q, s.set(scale, scale * (0.9 + rng() * 0.25), scale));
       trunkMesh.setMatrixAt(i, m);
       canopyMesh.setMatrixAt(i, m);
+      if (overlayMesh) overlayMesh.setMatrixAt(i, m);
       // Near-white jitter: brightness varies tree to tree, with a faint
       // warm/cool R↔B skew for subtle hue diversity over the season base.
       const bright = 0.82 + rng() * 0.18;
@@ -527,12 +643,25 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     trunkMesh.castShadow = true;
     canopyMesh.castShadow = true;
     canopyMesh.receiveShadow = true;
-    if (leafCanopy) canopyMesh.customDepthMaterial = leafDepthMat;
+    if (leafCanopy) {
+      canopyMesh.customDepthMaterial = leafDepthMat;
+      leafCanopyMeshes.push(canopyMesh);
+    }
     group.add(trunkMesh, canopyMesh);
+    if (overlayMesh) {
+      overlayMesh.castShadow = true;
+      overlayMesh.receiveShadow = true;
+      overlayMesh.customDepthMaterial = overlay!.depthMat;
+      group.add(overlayMesh);
+    }
   };
 
   placeTrees("decid", decid, leafMat, barkMat, 5.5, true);
-  placeTrees("conifer", conif, needleMat, barkMat, 6.2, false);
+  placeTrees("conifer", conif, needleMat, barkMat, 6.2, false, {
+    geo: coniferNeedleGeo,
+    mat: needleCardMat,
+    depthMat: needleCardDepthMat,
+  });
   placeTrees("birch", birch, leafMat, birchBarkMat, 6.5, true);
 
   // --- Spring blossom: pink/white crowns on a fraction of broadleaf trees -----
@@ -823,6 +952,11 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
       uniforms.uAutumn.value = isAutumn ? 1 : 0;
       if (isAutumn) leafMat.color.setRGB(0.9, 0.9, 0.86);
       else leafMat.color.copy(s.deciduousColor); // conifers stay evergreen
+      // Deciduous/birch shed entirely in winter: hide the leaf crowns so the
+      // bare trunk + branches stand leafless over the snow. Conifer needle
+      // foliage is untouched here, so evergreens keep their needles.
+      const bare = s.name === "winter";
+      for (const m of leafCanopyMeshes) m.visible = !bare;
       grassMat.color.copy(s.grassColor);
       if (grassMesh) grassMesh.visible = !s.grassHidden;
       // Wildflowers only bloom in spring and summer.

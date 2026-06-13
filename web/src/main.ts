@@ -193,7 +193,7 @@ async function init(): Promise<void> {
     dayNight.update(hours, player.position, weather.overcast, elapsed);
     lamps.update(player.position, dayNight.nightFactor);
     weather.update(dt, elapsed, camera.position);
-    vegetation.update(elapsed);
+    vegetation.update(elapsed, camera.position);
     // Leaf backlight: sun travel direction (sun→scene) in view space.
     camera.updateMatrixWorld();
     sunTravelView.copy(dayNight.sunDirection).negate().transformDirection(camera.matrixWorldInverse);

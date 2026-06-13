@@ -33,14 +33,23 @@ interface VegUniforms {
   uSunColor: { value: THREE.Color };
   /** Backlight strength, folded with daylight so it fades out at night. */
   uBacklit: { value: number };
+  /** Camera world position — drives the canopy distance LOD. */
+  uCamPos: { value: THREE.Vector3 };
 }
+
+/**
+ * Beyond this distance (m) a canopy drops its inner leaf cards (aDetail==1),
+ * keeping only the outer silhouette shell — far fewer alpha-tested fragments
+ * for distant trees, with the shape preserved. Past the fog this is subtle.
+ */
+const CANOPY_LOD_DIST = 110;
 
 export interface VegetationResult {
   group: THREE.Group;
   /** [x, y, z, radius, height] per tree — cylinder colliders for Rapier. */
   treeColliders: number[];
-  /** Call once per frame with elapsed seconds to drive the wind. */
-  update(time: number): void;
+  /** Call once per frame with elapsed seconds (wind) + camera pos (canopy LOD). */
+  update(time: number, camPos: THREE.Vector3): void;
   /**
    * Feed the current sun for leaf backlighting.
    * @param dirView sun travel direction (sun→scene) in view space
@@ -65,18 +74,23 @@ function addVegShader(
   heightRef: number,
   snowOnTop: boolean,
   backlit: boolean,
+  lod: boolean,
 ): void {
   // r170 caches programs by onBeforeCompile.toString() — identical closure
   // source would silently share one program across different constants.
-  mat.customProgramCacheKey = () => `veg:${amplitude}:${heightRef}:${snowOnTop}:${backlit}`;
+  mat.customProgramCacheKey = () => `veg:${amplitude}:${heightRef}:${snowOnTop}:${backlit}:${lod}`;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = uniforms.uTime;
     shader.uniforms.uSnow = uniforms.uSnow;
     shader.uniforms.uSunDirView = uniforms.uSunDirView;
     shader.uniforms.uSunColor = uniforms.uSunColor;
     shader.uniforms.uBacklit = uniforms.uBacklit;
+    if (lod) shader.uniforms.uCamPos = uniforms.uCamPos;
     shader.vertexShader = shader.vertexShader
-      .replace("#include <common>", `#include <common>\nuniform float uTime;${snowOnTop ? "\nvarying float vSnowUp;" : ""}`)
+      .replace(
+        "#include <common>",
+        `#include <common>\nuniform float uTime;${snowOnTop ? "\nvarying float vSnowUp;" : ""}${lod ? "\nattribute float aDetail;\nuniform vec3 uCamPos;" : ""}`,
+      )
       .replace(
         "#include <begin_vertex>",
         `#include <begin_vertex>
@@ -89,7 +103,15 @@ function addVegShader(
           float sway = sin(uTime * 1.6 + phase) + 0.5 * sin(uTime * 3.7 + phase * 1.3);
           transformed.x += sway * ${amplitude.toFixed(3)} * strength;
           transformed.z += cos(uTime * 1.3 + phase) * ${(amplitude * 0.7).toFixed(3)} * strength;
-        }`,
+        }${lod ? `
+        {
+          // Distance LOD: collapse inner canopy cards to a point (degenerate,
+          // not rasterized) once the tree is far — keeps the silhouette shell.
+          vec4 iwp = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+          if (aDetail > 0.5 && distance(iwp.xyz, uCamPos) > ${CANOPY_LOD_DIST.toFixed(1)}) {
+            transformed = vec3(0.0);
+          }
+        }` : ""}`,
       );
     if (snowOnTop) {
       shader.fragmentShader = shader.fragmentShader
@@ -139,6 +161,7 @@ function leafyCanopyGeometry(
   const positions: number[] = [];
   const normals: number[] = [];
   const uvs: number[] = [];
+  const detail: number[] = []; // 1 = inner card (LOD-collapsible), 0 = silhouette
   const indices: number[] = [];
   const n = new THREE.Vector3();
   const tan = new THREE.Vector3();
@@ -156,6 +179,10 @@ function leafyCanopyGeometry(
       py = rng() * 2 - 1;
       pz = rng() * 2 - 1;
     } while (px * px + py * py + pz * pz > 1);
+    // Normalized radius within the ellipsoid (0 center … 1 surface). Cards in
+    // the inner core are interior fill the silhouette doesn't need at range.
+    const radiusFrac = Math.sqrt(px * px + py * py + pz * pz);
+    const isInner = radiusFrac < 0.75 ? 1 : 0;
     px *= rx;
     py *= ry;
     pz *= rx;
@@ -182,6 +209,7 @@ function leafyCanopyGeometry(
       normals.push(n.x, n.y, n.z);
     }
     uvs.push(0, 0, 1, 0, 1, 1, 0, 1);
+    detail.push(isInner, isInner, isInner, isInner);
     indices.push(vbase, vbase + 1, vbase + 2, vbase, vbase + 2, vbase + 3);
     vbase += 4;
   }
@@ -189,6 +217,7 @@ function leafyCanopyGeometry(
   geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
   geo.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
   geo.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute("aDetail", new THREE.Float32BufferAttribute(detail, 1));
   geo.setIndex(indices);
   return geo;
 }
@@ -279,6 +308,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     uSunDirView: { value: new THREE.Vector3(0, -1, 0) },
     uSunColor: { value: new THREE.Color(1, 1, 1) },
     uBacklit: { value: 0 },
+    uCamPos: { value: new THREE.Vector3() },
   };
 
   // Precompute road segments for "don't plant on the road" rejection.
@@ -361,8 +391,8 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     roughness: 0.9,
   });
   const needleMat = new THREE.MeshStandardMaterial({ color: 0x2e5230, roughness: 0.9, flatShading: true });
-  addVegShader(leafMat, uniforms, 0.07, 3.5, true, true);
-  addVegShader(needleMat, uniforms, 0.045, 3.0, true, true);
+  addVegShader(leafMat, uniforms, 0.07, 3.5, true, true, true); // leaf-card canopies LOD
+  addVegShader(needleMat, uniforms, 0.045, 3.0, true, true, false); // solid cones, no card LOD
 
   // Shadows must honor the leaf alpha or canopies cast solid square blocks —
   // a depth material carrying the same cutout gives dappled shade instead.
@@ -469,7 +499,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     side: THREE.DoubleSide,
     roughness: 0.9,
   });
-  addVegShader(grassMat, uniforms, 0.12, 0.6, false, false);
+  addVegShader(grassMat, uniforms, 0.12, 0.6, false, false, false);
 
   const forestBounds = world.forests.map(polygonBounds);
   const inForest = (x: number, z: number): boolean => {
@@ -532,7 +562,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     side: THREE.DoubleSide,
     roughness: 0.85,
   });
-  addVegShader(flowerMat, uniforms, 0.1, 0.5, false, false); // sway like grass, no snow
+  addVegShader(flowerMat, uniforms, 0.1, 0.5, false, false, false); // sway like grass, no snow
   let flowerMesh: THREE.InstancedMesh | null = null;
   if (flowerSpots.length > 0) {
     flowerMesh = new THREE.InstancedMesh(grassGeometry(), flowerMat, flowerSpots.length);
@@ -556,8 +586,9 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   return {
     group,
     treeColliders,
-    update(time: number) {
+    update(time: number, camPos: THREE.Vector3) {
       uniforms.uTime.value = time;
+      uniforms.uCamPos.value.copy(camPos);
     },
     setSun(dirView: THREE.Vector3, color: THREE.Color, strength: number) {
       uniforms.uSunDirView.value.copy(dirView);

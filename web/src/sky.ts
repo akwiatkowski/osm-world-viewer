@@ -80,6 +80,8 @@ export class DayNight {
   private readonly mistOffset = new THREE.Vector2();
   private lastDriftTime = 0;
   private readonly nightEmissives: { mat: THREE.MeshStandardMaterial; intensity: number }[] = [];
+  // Transparent overlays (window light pools) faded in at night by opacity.
+  private readonly nightGlows: { mat: THREE.Material; max: number; mesh: THREE.Object3D }[] = [];
 
   constructor(
     private readonly scene: THREE.Scene,
@@ -208,6 +210,17 @@ export class DayNight {
     this.nightEmissives.push({ mat, intensity });
   }
 
+  /**
+   * Transparent overlay (e.g. the ground light pools under lit windows) faded
+   * in at night: opacity ramps with nightFactor up to `max`. The mesh is hidden
+   * outright by day so the additive quads cost nothing while the sun is up.
+   */
+  addNightGlow(mat: THREE.Material, max: number, mesh: THREE.Object3D): void {
+    mat.transparent = true;
+    mesh.visible = false;
+    this.nightGlows.push({ mat, max, mesh });
+  }
+
   /** Shared cloud-sheet drift offset — terrain reads it so cloud SHADOWS track
    *  the visible clouds on the same wind. */
   get cloudDrift(): THREE.Vector2 {
@@ -318,6 +331,11 @@ export class DayNight {
 
     for (const e of this.nightEmissives) {
       e.mat.emissiveIntensity = e.intensity * this.nightFactor;
+    }
+    for (const g of this.nightGlows) {
+      const lit = this.nightFactor > 0.02;
+      g.mesh.visible = lit;
+      if (lit) g.mat.opacity = g.max * this.nightFactor;
     }
 
     // --- Wind-driven drift for the cloud + mist sheets ---------------------

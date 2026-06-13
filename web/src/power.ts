@@ -20,6 +20,44 @@ const ARM_DROP = 0.5;       // wires attach this far below the pole top
 const WIRE_SAMPLES = 8;     // sub-segments per span for a smooth sag
 const SAG_FRACTION = 0.035; // mid-span droop as a fraction of span length
 
+/** Roads that get a procedural distribution line when OSM maps no power. */
+const POWERED_ROADS = new Set(["residential", "tertiary", "secondary", "primary", "living_street", "unclassified"]);
+const PROC_POLE_SPACING = 40; // m between procedural poles
+
+/**
+ * Fallback distribution grid when OSM has no power data: a wood-pole line runs
+ * along one verge of every through-village road, poles every ~40 m. Mirrors the
+ * procedural street-lamp fallback — Polish villages have overhead lines on every
+ * street, but they're rarely mapped. Real OSM power=line/minor_line wins when present.
+ */
+function proceduralPowerLines(world: WorldData): PowerLineData[] {
+  const out: PowerLineData[] = [];
+  for (const road of world.roads) {
+    if (!POWERED_ROADS.has(road.highway)) continue;
+    const poles: Vec2[] = [];
+    let acc = PROC_POLE_SPACING * 0.5;
+    for (let i = 1; i < road.path.length; i++) {
+      const [x1, z1] = road.path[i - 1];
+      const [x2, z2] = road.path[i];
+      const segLen = Math.hypot(x2 - x1, z2 - z1);
+      if (segLen < 0.01) continue;
+      // Left-side perpendicular — keep poles on one consistent verge.
+      const nx = (z2 - z1) / segLen;
+      const nz = -(x2 - x1) / segLen;
+      const off = road.width / 2 + 1.2;
+      let along = acc;
+      while (along < segLen) {
+        const t = along / segLen;
+        poles.push([x1 + (x2 - x1) * t + nx * off, z1 + (z2 - z1) * t + nz * off]);
+        along += PROC_POLE_SPACING;
+      }
+      acc = along - segLen;
+    }
+    if (poles.length >= 2) out.push({ path: poles, minor: true });
+  }
+  return out;
+}
+
 /** Per-vertex horizontal unit perpendicular to the line (crossarm axis). */
 function perpAt(path: Vec2[], i: number): THREE.Vector2 {
   let dx = 0;
@@ -31,11 +69,20 @@ function perpAt(path: Vec2[], i: number): THREE.Vector2 {
   return new THREE.Vector2(-dz / len, dx / len);
 }
 
-export function buildPowerLines(world: WorldData, heightAt: (x: number, z: number) => number): THREE.Group {
+export interface PowerResult {
+  group: THREE.Group;
+  /** true when the lines were procedurally generated (no OSM power data). */
+  procedural: boolean;
+}
+
+export function buildPowerLines(world: WorldData, heightAt: (x: number, z: number) => number): PowerResult {
   const group = new THREE.Group();
   group.name = "power";
-  const lines: PowerLineData[] = world.powerLines ?? [];
-  if (lines.length === 0) return group;
+  // Real OSM power wins; otherwise fall back to a procedural village grid.
+  const hasReal = !!(world.powerLines && world.powerLines.length > 0);
+  const procedural = !hasReal;
+  const lines: PowerLineData[] = hasReal ? world.powerLines! : proceduralPowerLines(world);
+  if (lines.length === 0) return { group, procedural };
 
   const half = world.sizeMeters / 2;
   const inTile = (x: number, z: number) => x >= -half && x <= half && z >= -half && z <= half;
@@ -141,5 +188,5 @@ export function buildPowerLines(world: WorldData, heightAt: (x: number, z: numbe
     group.add(new THREE.LineSegments(geo, mat));
   }
 
-  return group;
+  return { group, procedural };
 }

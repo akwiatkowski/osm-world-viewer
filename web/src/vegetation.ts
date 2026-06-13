@@ -408,6 +408,33 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
       if (rng() < 0.5) treeSpots.push({ x, z, kind: fieldKind() });
     }
   }
+  // Lone trees dotted across farmland margins (field/hedgerow trees).
+  for (const farm of world.farmland) {
+    for (const [x, z] of scatterInPolygon(farm, 32, rng, plantable)) {
+      if (rng() < 0.4) treeSpots.push({ x, z, kind: fieldKind() });
+    }
+  }
+  // Small copses (kępy drzew): a handful of clustered trees in random open
+  // ground — breaks up the empty fields the way real Polish countryside does.
+  // Count scales with tile area (~11 on a 1 km tile); tune COPSE_DENSITY.
+  const insideForest = (x: number, z: number): boolean => world.forests.some((poly) => pointInPolygon(x, z, poly));
+  const COPSE_DENSITY = 1 / 90000; // copses per m² of tile
+  const copses = Math.round(world.sizeMeters * world.sizeMeters * COPSE_DENSITY);
+  for (let c = 0; c < copses; c++) {
+    const sx = (rng() - 0.5) * 2 * half;
+    const sz = (rng() - 0.5) * 2 * half;
+    if (!plantable(sx, sz) || insideForest(sx, sz)) continue;
+    const groupKind = fieldKind();
+    const n = 3 + Math.floor(rng() * 5); // 3–7 trees
+    for (let i = 0; i < n; i++) {
+      const a = rng() * Math.PI * 2;
+      const r = rng() * 6; // within ~6 m
+      const x = sx + Math.cos(a) * r;
+      const z = sz + Math.sin(a) * r;
+      // Mostly one species per copse, with the odd intruder.
+      if (plantable(x, z)) treeSpots.push({ x, z, kind: rng() < 0.75 ? groupKind : fieldKind() });
+    }
+  }
   if (treeSpots.length > MAX_TREES) treeSpots = treeSpots.slice(0, MAX_TREES);
 
   const barkMat = new THREE.MeshStandardMaterial({ color: 0x5e4630, roughness: 1.0 });
@@ -682,18 +709,25 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   }
 
   // --- Seasonal drift: falling leaves (autumn) / drifting petals (spring) ----
-  // A light point cloud in a box that follows the camera (same world-fixed
-  // wrap trick as the weather particles), drifting on the shared wind. Season
-  // sets the colour/size and toggles it; summer & winter show nothing.
-  const DRIFT_COUNT = 360;
-  const DRIFT_BOX = 26;
+  // Leaves don't fall out of an empty sky — each particle is shed from an actual
+  // broadleaf canopy near the camera, falls in WORLD space, then rests on the
+  // ground for a random spell before another leaf lets go (intermittent, not a
+  // steady snow). Over treeless fields nothing falls. Conifers don't shed.
+  const broadleaf: { x: number; z: number; top: number }[] = [];
+  for (const t of treeSpots) {
+    if (t.kind === "conifer") continue;
+    broadleaf.push({ x: t.x, z: t.z, top: heightAt(t.x, t.z) + 5 }); // ~canopy height
+  }
+  const DRIFT_COUNT = 220;
+  const DRIFT_BOX = 26; // only trees within this radius of the camera shed visibly
+  const PARKED_Y = -1e4; // a particle waiting to be shed lives far below ground
   const driftPos = new Float32Array(DRIFT_COUNT * 3);
   const driftPhase = new Float32Array(DRIFT_COUNT);
+  const driftTimer = new Float32Array(DRIFT_COUNT); // seconds until this leaf next drops
   for (let i = 0; i < DRIFT_COUNT; i++) {
-    driftPos[i * 3] = (rng() * 2 - 1) * DRIFT_BOX;
-    driftPos[i * 3 + 1] = rng() * DRIFT_BOX;
-    driftPos[i * 3 + 2] = (rng() * 2 - 1) * DRIFT_BOX;
+    driftPos[i * 3 + 1] = PARKED_Y;
     driftPhase[i] = rng() * Math.PI * 2;
+    driftTimer[i] = rng() * 5; // staggered first drop so they don't release in unison
   }
   const driftGeo = new THREE.BufferGeometry();
   driftGeo.setAttribute("position", new THREE.BufferAttribute(driftPos, 3));
@@ -711,11 +745,24 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   group.add(driftMesh);
   let driftMode: "off" | "autumn" | "spring" = "off";
   let driftFall = 0;
-  const driftLastCam = new THREE.Vector3(NaN, NaN, NaN);
   let driftLastTime = 0;
-  const driftWrap = (v: number): number => {
-    const span = 2 * DRIFT_BOX;
-    return ((((v + DRIFT_BOX) % span) + span) % span) - DRIFT_BOX;
+  // Broadleaf trees within DRIFT_BOX of the camera — recomputed only when the
+  // camera moves a few metres (cheap linear scan, same throttle idea as lamps).
+  let nearbyTrees: { x: number; z: number; top: number }[] = [];
+  const driftScanPos = new THREE.Vector3(NaN, NaN, NaN);
+  // Drop a parked leaf from a random nearby canopy; if none, retry shortly.
+  const respawnLeaf = (i: number): void => {
+    if (nearbyTrees.length === 0) {
+      driftTimer[i] = 1.0;
+      return;
+    }
+    const tree = nearbyTrees[(rng() * nearbyTrees.length) | 0];
+    const ang = rng() * Math.PI * 2;
+    const rad = rng() * 2.2; // within the crown spread
+    driftPos[i * 3] = tree.x + Math.cos(ang) * rad;
+    driftPos[i * 3 + 1] = tree.top + (rng() - 0.5) * 1.6;
+    driftPos[i * 3 + 2] = tree.z + Math.sin(ang) * rad;
+    driftTimer[i] = 0; // 0 = currently falling
   };
 
   return {
@@ -727,18 +774,34 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
 
       if (driftMode !== "off") {
         const dt = Math.min(0.1, time - driftLastTime);
-        const dxCam = Number.isNaN(driftLastCam.x) ? 0 : camPos.x - driftLastCam.x;
-        const dzCam = Number.isNaN(driftLastCam.z) ? 0 : camPos.z - driftLastCam.z;
-        driftLastCam.copy(camPos);
+        // Refresh the nearby-canopy list when the camera has wandered a few m.
+        if (driftScanPos.distanceToSquared(camPos) > 9) {
+          driftScanPos.copy(camPos);
+          nearbyTrees = broadleaf.filter((t) => (t.x - camPos.x) ** 2 + (t.z - camPos.z) ** 2 < DRIFT_BOX * DRIFT_BOX);
+        }
         const wd = uniforms.uWindDir.value;
         const ws = uniforms.uWindStrength.value;
         for (let i = 0; i < DRIFT_COUNT; i++) {
-          driftPos[i * 3 + 1] -= (driftFall + Math.sin(driftPhase[i]) * 0.15) * dt;
-          driftPos[i * 3] = driftWrap(driftPos[i * 3] - dxCam + (Math.sin(time * 0.7 + driftPhase[i]) * 0.5 + wd.x * ws * 1.6) * dt);
-          driftPos[i * 3 + 2] = driftWrap(driftPos[i * 3 + 2] - dzCam + (Math.cos(time * 0.6 + driftPhase[i] * 1.3) * 0.5 + wd.y * ws * 1.6) * dt);
-          if (driftPos[i * 3 + 1] < -3) driftPos[i * 3 + 1] += DRIFT_BOX + 3;
+          if (driftTimer[i] > 0) {
+            // Resting on the ground — count down, then shed a fresh leaf.
+            driftTimer[i] -= dt;
+            if (driftTimer[i] <= 0) respawnLeaf(i);
+            continue;
+          }
+          // Falling: gravity + a little flutter + the shared wind, in world space.
+          const x = driftPos[i * 3] + (Math.sin(time * 0.7 + driftPhase[i]) * 0.5 + wd.x * ws * 1.6) * dt;
+          const z = driftPos[i * 3 + 2] + (Math.cos(time * 0.6 + driftPhase[i] * 1.3) * 0.5 + wd.y * ws * 1.6) * dt;
+          const y = driftPos[i * 3 + 1] - (driftFall + Math.sin(driftPhase[i]) * 0.15) * dt;
+          driftPos[i * 3] = x;
+          driftPos[i * 3 + 2] = z;
+          driftPos[i * 3 + 1] = y;
+          // Landed: park it below ground and wait a random spell before reshedding.
+          if (y < heightAt(x, z)) {
+            driftPos[i * 3 + 1] = PARKED_Y;
+            driftTimer[i] = 1.5 + rng() * 4.5;
+          }
         }
-        driftMesh.position.set(camPos.x, camPos.y, camPos.z);
+        driftMesh.position.set(0, 0, 0); // positions are world-space now
         driftGeo.getAttribute("position").needsUpdate = true;
       }
       driftLastTime = time;

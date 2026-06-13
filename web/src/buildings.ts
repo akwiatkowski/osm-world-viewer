@@ -16,7 +16,7 @@ import * as THREE from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import type { BuildingData, Vec2, WorldData } from "./types";
 import { ensureWinding, makeRng, orientedBoundingBox, polygonArea, polygonCentroid } from "./geometry";
-import { brickTexture, metalRoofTexture, plankTexture, plasterTexture, roofTileTexture } from "./textures";
+import { brickTexture, metalRoofTexture, plankTexture, plasterTexture, roofTileTexture, windowGlowTexture } from "./textures";
 
 const METERS_PER_LEVEL = 2.8;
 const ROOF_OVERHANG = 0.35;
@@ -224,6 +224,8 @@ interface WindowSlot {
   sy: number;
   /** Houses get a protruding windowsill; farm buildings don't. */
   sill: boolean;
+  /** Storey index (0 = ground floor) — only ground windows pool light below. */
+  floor: number;
 }
 
 interface DoorSlot {
@@ -244,6 +246,8 @@ export interface BuildingsResult {
   colliderIndices: Uint32Array;
   /** Ramp emissiveIntensity on this material for the night window glow. */
   litGlass: THREE.MeshStandardMaterial;
+  /** Ground light-pool quads + their material — opacity ramped at night. */
+  windowGlow: { mat: THREE.MeshBasicMaterial; mesh: THREE.InstancedMesh };
 }
 
 type RoofKind = "gabled" | "hipped" | "pyramidal" | "flat";
@@ -432,6 +436,7 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
               lit: rng() < 0.55,
               sy: winSy,
               sill: winSill,
+              floor: f,
             });
           }
         }
@@ -531,16 +536,25 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
         // true wall plane (no overhang), unlike the roof quads above.
         const wl = obb.longLen / 2;
         const ws = obb.shortLen / 2;
-        const Bw = p(wl, ws);
-        const A2w = p(wl, -ws);
-        const Aw = p(-wl, ws);
-        const B2w = p(-wl, -ws);
-        const Rbw = p(wl, 0);
-        const Raw = p(-wl, 0);
-        const nL = new THREE.Vector3(L[0], 0, L[1]);
-        walls.tri([Bw[0], eaveY, Bw[1], 0, 0], [A2w[0], eaveY, A2w[1], 2 * ws, 0], [Rbw[0], ridgeY, Rbw[1], ws, ridgeH], nL, tint);
-        const nL2 = new THREE.Vector3(-L[0], 0, -L[1]);
-        walls.tri([B2w[0], eaveY, B2w[1], 0, 0], [Aw[0], eaveY, Aw[1], 2 * ws, 0], [Raw[0], ridgeY, Raw[1], ws, ridgeH], nL2, tint);
+        const dY = ridgeY - eaveY;
+        // orientedBoundingBox returns (long, short) with DIFFERENT handedness
+        // between its du>=dv and du<dv branches, so any FIXED winding is
+        // back-facing for ~half the houses (a see-through gable). Derive the
+        // winding from the geometry instead: order the two eave corners so the
+        // triangle's geometric normal points along the outward dir.
+        const gableEnd = (lSign: number, outX: number, outZ: number): void => {
+          const c1 = p(wl * lSign, ws);
+          const c2 = p(wl * lSign, -ws);
+          const rg = p(wl * lSign, 0);
+          // Sign of (c1→c2 ⨯ c1→ridge)·outward (horizontal part); flip if inward.
+          const facing = dY * ((c2[0] - c1[0]) * outZ - (c2[1] - c1[1]) * outX);
+          const a = facing >= 0 ? c1 : c2;
+          const b = facing >= 0 ? c2 : c1;
+          const nrm = new THREE.Vector3(outX, 0, outZ);
+          walls.tri([a[0], eaveY, a[1], 0, 0], [b[0], eaveY, b[1], 2 * ws, 0], [rg[0], ridgeY, rg[1], ws, ridgeH], nrm, tint);
+        };
+        gableEnd(1, L[0], L[1]);
+        gableEnd(-1, -L[0], -L[1]);
       } else {
         // Hip end triangles in the roof material.
         const hipLen = hl - hl2;
@@ -846,6 +860,43 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
   placeGlass(litGlassMesh, litSlots);
   placeGlass(unlitGlassMesh, unlitSlots);
 
+  // --- Night light pools ("inverted shadows") --------------------------------
+  // A lit ground-floor window spills warm light onto the ground in front of it.
+  // Real lights per window would be far too many, so each is faked with a soft
+  // additive quad laid flat on the terrain — invisible by day, ramped up at
+  // night by DayNight.addNightGlow (opacity follows nightFactor). Only ground
+  // windows qualify: upper-floor spill wouldn't read as a ground pool and would
+  // just stack a second patch on the same spot.
+  const glowSlots = litSlots.filter((w) => w.floor === 0);
+  const glowMat = new THREE.MeshBasicMaterial({
+    map: windowGlowTexture(),
+    color: 0xffb060, // warm tungsten — matches the window emissive (0xffb866)
+    transparent: true,
+    opacity: 0, // DayNight ramps this with nightFactor
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    fog: true, // distant pools dissolve into night haze
+  });
+  // Plane laid flat (normal +Y) and elongated along the facade normal so the
+  // pool stretches away from the wall; the texture's bright spot sits at the
+  // near (sill) end and tails off into the yard.
+  const glowGeo = new THREE.PlaneGeometry(3.2, 5.0);
+  glowGeo.rotateX(-Math.PI / 2);
+  const glowMesh = new THREE.InstancedMesh(glowGeo, glowMat, glowSlots.length);
+  glowMesh.frustumCulled = false; // tile-spanning instances; geometry bounds would mis-cull
+  glowMesh.renderOrder = 2; // after opaque ground + cloud-shadow shader
+  glowSlots.forEach((w, i) => {
+    const gy = heightAt(w.x, w.z);
+    // Centre pushed ~1.6 m out from the wall + a touch of size jitter so rows
+    // of identical windows don't stamp identical pools.
+    const scale = 0.85 + rng() * 0.4;
+    q.setFromAxisAngle(yAxis, Math.atan2(w.nx, w.nz));
+    m.compose(v.set(w.x + w.nx * 1.6, gy + 0.08, w.z + w.nz * 1.6), q, s.set(scale, 1, scale));
+    glowMesh.setMatrixAt(i, m);
+  });
+  s.set(1, 1, 1);
+  if (glowSlots.length > 0) group.add(glowMesh);
+
   // Windowsills: small protruding ledges under house windows.
   const sillSlots = windows.filter((w) => w.sill);
   const sillGeo = new THREE.BoxGeometry(1.3, 0.07, 0.2);
@@ -890,5 +941,6 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
     colliderVertices: Float32Array.from(colliderPos),
     colliderIndices: Uint32Array.from(colliderIdx),
     litGlass: litMat,
+    windowGlow: { mat: glowMat, mesh: glowMesh },
   };
 }

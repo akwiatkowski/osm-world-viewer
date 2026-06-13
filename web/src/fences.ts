@@ -12,7 +12,7 @@
  */
 
 import * as THREE from "three";
-import { buildRibbon } from "./geometry";
+import { buildRibbon, polygonCentroid } from "./geometry";
 import { densifyPath } from "./roads";
 import type { SeasonAppearance } from "./season";
 import type { BarrierData, WorldData } from "./types";
@@ -46,9 +46,121 @@ function pushQuad(
   t.indices.push(o, o + 1, o + 2, o, o + 2, o + 3);
 }
 
+/** A square-section vertical box (fence post) centred at (cx,cz), y0→y1. */
+function pushBox(t: StripTarget, cx: number, cz: number, y0: number, y1: number, hw: number): void {
+  const corners: [number, number][] = [[cx - hw, cz - hw], [cx + hw, cz - hw], [cx + hw, cz + hw], [cx - hw, cz + hw]];
+  const n = new THREE.Vector3();
+  const u0 = new THREE.Vector2(0, 0), u1 = new THREE.Vector2(1, 0), u2 = new THREE.Vector2(1, 1), u3 = new THREE.Vector2(0, 1);
+  for (let i = 0; i < 4; i++) {
+    const [x1, z1] = corners[i];
+    const [x2, z2] = corners[(i + 1) % 4];
+    const dx = x2 - x1, dz = z2 - z1;
+    const len = Math.hypot(dx, dz) || 1;
+    n.set(dz / len, 0, -dx / len); // outward for the CCW corner ring
+    pushQuad(t,
+      new THREE.Vector3(x1, y0, z1), new THREE.Vector3(x2, y0, z2),
+      new THREE.Vector3(x2, y1, z2), new THREE.Vector3(x1, y1, z1), n, u0, u1, u2, u3);
+  }
+  pushQuad(t,
+    new THREE.Vector3(cx - hw, y1, cz - hw), new THREE.Vector3(cx + hw, y1, cz - hw),
+    new THREE.Vector3(cx + hw, y1, cz + hw), new THREE.Vector3(cx - hw, y1, cz + hw),
+    new THREE.Vector3(0, 1, 0), u0, u1, u2, u3);
+}
+
+// Picket fence geometry. Every part is a real extruded box (it has depth), so
+// the fence reads as a 3-D object from any angle, with see-through gaps between
+// the pickets. Spacing is generous to keep the merged mesh affordable even when
+// every garden plot gets ringed.
+const PICKET_SPACING = 0.18; // centre-to-centre (m) → ~10 cm see-through gaps
+const PICKET_HALF_W = 0.04; // half board width along the line → 8 cm pickets
+const PICKET_HALF_D = 0.015; // half board depth through the line → 3 cm thick
+const RAIL_HALF_D = 0.025; // half depth of the horizontal stringers
+const RAIL_H = 0.06; // vertical thickness of each stringer
+
 /**
- * Flat double-sided vertical strip down the centreline. Used for fences (the
- * picket texture carries the gaps) and as the collider centreline for walls.
+ * A box with arbitrary footprint: half-width `hw` along the fence tangent
+ * (tx,tz) and half-depth `hd` across it, extruded y0→y1. Gives pickets and
+ * rails real thickness (unlike a flat quad) so they cast and catch light on
+ * every face. Per-face normals, no shared verts — stays crisp without
+ * computeVertexNormals.
+ */
+function pushOrientedBox(
+  t: StripTarget, cx: number, cz: number, y0: number, y1: number,
+  tx: number, tz: number, hw: number, hd: number,
+): void {
+  const px = tz, pz = -tx; // unit normal across the line
+  const corners: [number, number][] = [
+    [cx - tx * hw - px * hd, cz - tz * hw - pz * hd],
+    [cx + tx * hw - px * hd, cz + tz * hw - pz * hd],
+    [cx + tx * hw + px * hd, cz + tz * hw + pz * hd],
+    [cx - tx * hw + px * hd, cz - tz * hw + pz * hd],
+  ];
+  const n = new THREE.Vector3();
+  const u0 = new THREE.Vector2(0, 0), u1 = new THREE.Vector2(1, 0), u2 = new THREE.Vector2(1, 1), u3 = new THREE.Vector2(0, 1);
+  for (let i = 0; i < 4; i++) {
+    const [x1, z1] = corners[i];
+    const [x2, z2] = corners[(i + 1) % 4];
+    const dx = x2 - x1, dz = z2 - z1;
+    const len = Math.hypot(dx, dz) || 1;
+    n.set(dz / len, 0, -dx / len);
+    pushQuad(t,
+      new THREE.Vector3(x1, y0, z1), new THREE.Vector3(x2, y0, z2),
+      new THREE.Vector3(x2, y1, z2), new THREE.Vector3(x1, y1, z1), n, u0, u1, u2, u3);
+  }
+  // Top cap.
+  pushQuad(t,
+    new THREE.Vector3(corners[0][0], y1, corners[0][1]), new THREE.Vector3(corners[1][0], y1, corners[1][1]),
+    new THREE.Vector3(corners[2][0], y1, corners[2][1]), new THREE.Vector3(corners[3][0], y1, corners[3][1]),
+    new THREE.Vector3(0, 1, 0), u0, u1, u2, u3);
+}
+
+/**
+ * A see-through picket fence: spaced 3-D pickets, two horizontal rails and
+ * square posts at ~2.5 m — all extruded boxes with real depth. Used for OSM
+ * fences and procedural plot borders.
+ */
+function appendFenceStrip(
+  t: StripTarget, path: [number, number][], height: number,
+  heightAt: (x: number, z: number) => number,
+): void {
+  const pts = densifyPath(path, TERRAIN_STEP);
+  const railYs = [height * 0.3, height * 0.72];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [x0, z0] = pts[i];
+    const [x1, z1] = pts[i + 1];
+    const seg = Math.hypot(x1 - x0, z1 - z0);
+    if (seg < 1e-4) continue;
+    const tx = (x1 - x0) / seg;
+    const tz = (z1 - z0) / seg;
+
+    // Two horizontal rails spanning the segment (terrain followed at midpoint).
+    const mx = (x0 + x1) / 2;
+    const mz = (z0 + z1) / 2;
+    const baseM = (heightAt(x0, z0) + heightAt(x1, z1)) / 2;
+    for (const ry of railYs) {
+      pushOrientedBox(t, mx, mz, baseM + ry, baseM + ry + RAIL_H, tx, tz, seg / 2, RAIL_HALF_D);
+    }
+
+    // Pickets at fixed arc-length spacing along this segment.
+    let along = PICKET_SPACING * 0.5;
+    while (along < seg) {
+      const px = x0 + tx * along;
+      const pz = z0 + tz * along;
+      const by = heightAt(px, pz);
+      pushOrientedBox(t, px, pz, by + 0.04, by + height * 0.96, tx, tz, PICKET_HALF_W, PICKET_HALF_D);
+      along += PICKET_SPACING;
+    }
+  }
+  // Square posts at ~2.5 m, a touch taller than the pickets.
+  for (const [x, z] of densifyPath(path, 2.5)) {
+    const y0 = heightAt(x, z);
+    pushBox(t, x, z, y0, y0 + height, 0.06);
+  }
+}
+
+/**
+ * Flat double-sided vertical strip down the centreline — used as the collider
+ * centreline for walls.
  */
 function appendFlatStrip(
   t: StripTarget, path: [number, number][], height: number,
@@ -142,39 +254,46 @@ function toMesh(t: StripTarget, mat: THREE.Material): THREE.Mesh | null {
   return mesh;
 }
 
-/** Small alpha-tested picket texture: vertical staves + two rails, gaps between. */
-function picketTexture(): THREE.Texture {
-  const c = document.createElement("canvas");
-  c.width = 64;
-  c.height = 64;
-  const ctx = c.getContext("2d")!;
-  ctx.clearRect(0, 0, 64, 64);
-  ctx.fillStyle = "#9b7d52"; // weathered timber
-  // Four staves, 8 px wide, 8 px gaps.
-  for (let i = 0; i < 4; i++) ctx.fillRect(i * 16 + 2, 4, 8, 60);
-  // Two horizontal rails.
-  ctx.fillRect(0, 16, 64, 6);
-  ctx.fillRect(0, 44, 64, 6);
-  const tex = new THREE.CanvasTexture(c);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
 const HEDGE_SUMMER = new THREE.Color(0x3f6e34);
 const HEDGE_WINTER = new THREE.Color(0xb9c4bd); // snow-dusted sage
+
+/** Residential kinds that get a procedural garden fence when OSM maps none. */
+const FENCED_KINDS = new Set(["house", "block", "commercial"]);
+
+/**
+ * Fallback plot fences when OSM has no barriers: ring each residential plot with
+ * a low timber fence, approximated by scaling the building footprint about its
+ * centroid (a garden boundary). Mirrors the procedural lamp/power fallbacks.
+ * Real OSM barriers (or, later, GUGiK cadastral parcels) win when present.
+ */
+function proceduralFences(world: WorldData): BarrierData[] {
+  const out: BarrierData[] = [];
+  const SCALE = 1.8; // footprint → garden-plot boundary
+  for (const b of world.buildings) {
+    if (!FENCED_KINDS.has(b.kind) || b.footprint.length < 3) continue;
+    const [cx, cz] = polygonCentroid(b.footprint);
+    const ring = b.footprint.map(([x, z]) => [cx + (x - cx) * SCALE, cz + (z - cz) * SCALE] as [number, number]);
+    ring.push(ring[0]); // close the loop so the fence rings the whole plot
+    out.push({ path: ring, kind: "fence", height: 1.3 });
+  }
+  return out;
+}
 
 export interface FencesResult {
   group: THREE.Group;
   colliderVertices: Float32Array;
   colliderIndices: Uint32Array;
   setSeason(s: SeasonAppearance): void;
+  /** Toggle plot-border / fence rendering (walls + hedges stay). */
+  setBordersVisible(v: boolean): void;
 }
 
 export function buildFences(world: WorldData, heightAt: (x: number, z: number) => number): FencesResult {
   const group = new THREE.Group();
   group.name = "fences";
-  const barriers: BarrierData[] = world.barriers ?? [];
+  // Real OSM barriers win; otherwise fall back to procedural garden fences.
+  const barriers: BarrierData[] =
+    world.barriers && world.barriers.length > 0 ? world.barriers : proceduralFences(world);
   const half = world.sizeMeters / 2;
 
   const wall = newTarget();
@@ -191,10 +310,11 @@ export function buildFences(world: WorldData, heightAt: (x: number, z: number) =
     const path = clamp(bar.path);
     if (bar.kind === "wall") {
       appendBoxStrip(wall, path, bar.height, 0.18, heightAt, 0.4);
-      appendFlatStrip(collider, path, bar.height, heightAt, 1);
+      appendFlatStrip(collider, path, bar.height, heightAt, 1); // walls block
     } else if (bar.kind === "fence") {
-      appendFlatStrip(fence, path, bar.height, heightAt, 1 / 1.2); // one picket tile per 1.2 m
-      appendFlatStrip(collider, path, bar.height, heightAt, 1);
+      // Modelled panel + posts (depth), and no collider — low garden fences /
+      // plot borders are passable, so the panel toggle fully removes them.
+      appendFenceStrip(fence, path, bar.height, heightAt);
     } else {
       appendBoxStrip(hedge, path, bar.height, 0.45, heightAt, 0.3); // passable
     }
@@ -203,9 +323,9 @@ export function buildFences(world: WorldData, heightAt: (x: number, z: number) =
   const wallMesh = toMesh(wall, new THREE.MeshStandardMaterial({ color: 0xb7b1a4, roughness: 0.95 }));
   if (wallMesh) group.add(wallMesh);
 
-  const fenceMesh = toMesh(fence, new THREE.MeshStandardMaterial({
-    map: picketTexture(), roughness: 0.85, side: THREE.DoubleSide, alphaTest: 0.5,
-  }));
+  // Picket fence: solid 3-D pickets, rails and posts. Warm weathered-timber
+  // brown (not painted white).
+  const fenceMesh = toMesh(fence, new THREE.MeshStandardMaterial({ color: 0x6e4a2b, roughness: 0.9 }));
   if (fenceMesh) group.add(fenceMesh);
 
   const hedgeMat = new THREE.MeshStandardMaterial({ color: HEDGE_SUMMER, roughness: 1.0 });
@@ -220,6 +340,9 @@ export function buildFences(world: WorldData, heightAt: (x: number, z: number) =
       // Green in summer/spring, warm-dulled in autumn (via groundTint), and
       // snowed-over in winter (lerp toward the sage-white winter color).
       hedgeMat.color.copy(HEDGE_SUMMER).lerp(HEDGE_WINTER, s.snow).multiply(s.groundTint);
+    },
+    setBordersVisible(v: boolean) {
+      if (fenceMesh) fenceMesh.visible = v;
     },
   };
 }

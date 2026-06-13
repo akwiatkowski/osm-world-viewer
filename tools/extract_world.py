@@ -27,9 +27,12 @@ Usage:
 import argparse
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
+import time
+import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -56,6 +59,21 @@ UMP_TILES = Path.home() / "projects/self/odkrywajacpolske/env/full/public/local/
 MINIMAP_ZOOMS = (14, 15, 16)
 
 CLIP_PBF = CACHE_DIR / "clip.osm.pbf"
+
+# GUGiK cadastral parcels (działki) — the real source for Polish plot borders
+# (OSM doesn't map them). We query the free ULDK point service at each building
+# centroid and render parcels that contain a building as garden-plot fences.
+# Responses are cached (append-only) under this dir; override with the env var.
+# Fetching is opt-in (--parcels / config fetch_parcels) so default extracts stay
+# offline. See findings/drone-telemetry.md sibling note on GUGiK.
+GUGIK_CACHE_DIR = Path(os.environ.get("GUGIK_CACHE_DIR", Path.home() / "projects/llm/input/gugik"))
+ULDK_URL = "https://uldk.gugik.gov.pl/"
+ULDK_PAUSE_S = 0.12  # polite delay between live (uncached) requests
+# Plot fence height (m) for rendered cadastral boundaries — low garden fence.
+PARCEL_FENCE_HEIGHT = 0.9
+# Don't fence parcels larger than this (m²) — big rural/field plots aren't
+# garden boundaries. Override with config.json "max_plot_area_m2".
+MAX_PLOT_AREA_M2 = 2000.0
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -132,6 +150,8 @@ def load_config(argv=None):
     parser.add_argument("--size", type=float, help="Tile size in meters (square)")
     parser.add_argument("--name", type=str, help="Display name of the place")
     parser.add_argument("--output", type=str, help="Output JSON path")
+    parser.add_argument("--parcels", action="store_true",
+                        help="Fetch GUGiK cadastral plot borders (network; cached under GUGIK_CACHE_DIR)")
     args = parser.parse_args(argv)
 
     config = {}
@@ -152,6 +172,8 @@ def load_config(argv=None):
         "lon": lon,
         "size": args.size or config.get("size_meters", 1000.0),
         "output": Path(args.output) if args.output else OUTPUT_PATH,
+        "fetch_parcels": args.parcels or config.get("fetch_parcels", False),
+        "max_plot_area": config.get("max_plot_area_m2", MAX_PLOT_AREA_M2),
     }
 
 
@@ -305,6 +327,91 @@ def copy_map_tiles(bbox, out_root):
                 shutil.copyfile(src, dst)
                 copied += 1
     print(f"Minimap tiles: copied {copied} (zooms {MINIMAP_ZOOMS})")
+
+
+# ---------------------------------------------------------------------------
+# GUGiK cadastral parcels (ULDK)
+# ---------------------------------------------------------------------------
+
+def parse_uldk_polygon(resp):
+    """
+    Parse a ULDK GetParcelByXY response into (parcel_id, ring) where ring is a
+    list of (lat, lon). Returns None on an error status or unparseable geometry.
+    Expected body: "0\\nSRID=4326;POLYGON((lon lat,lon lat,...))|<id>".
+    Pure (no I/O) so it is unit-tested.
+    """
+    if not resp:
+        return None
+    lines = resp.strip().splitlines()
+    if len(lines) < 2 or lines[0].strip() != "0":
+        return None  # status != 0 → "not found" / error
+    parts = lines[1].split("|")
+    geom = parts[0]
+    parcel_id = parts[1].strip() if len(parts) > 1 and parts[1].strip() else geom
+    start = geom.find("((")
+    end = geom.find("))", start)
+    if start < 0 or end < 0:
+        return None
+    ring = []
+    for pair in geom[start + 2:end].split(","):
+        xy = pair.split()
+        if len(xy) < 2:
+            continue
+        # WKT is "lon lat"; we store (lat, lon) to match latlon_to_local.
+        ring.append((float(xy[1]), float(xy[0])))
+    return (parcel_id, ring) if len(ring) >= 3 else None
+
+
+def uldk_parcel_at(lat, lon):
+    """
+    Fetch the cadastral parcel containing (lat, lon) from ULDK, with an
+    append-only on-disk cache under GUGIK_CACHE_DIR. Returns the raw response
+    text, or None on network/parse failure (caller then just skips that point).
+    """
+    GUGIK_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache = GUGIK_CACHE_DIR / f"{lat:.5f}_{lon:.5f}.txt"
+    if cache.exists():
+        return cache.read_text()
+    url = f"{ULDK_URL}?request=GetParcelByXY&xy={lon},{lat},4326&result=geom_wkt,id&srid=4326"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "osm-explorer-2/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            text = r.read().decode("utf-8", "replace")
+    except Exception as e:  # noqa: BLE001 — any network error → skip this parcel
+        print(f"  ULDK fetch failed at {lat:.5f},{lon:.5f}: {e}")
+        return None
+    # Only cache successful lookups so transient errors aren't frozen in.
+    if text.strip().startswith("0"):
+        cache.write_text(text)
+    time.sleep(ULDK_PAUSE_S)
+    return text
+
+
+def fetch_building_parcels(buildings):
+    """
+    For each building, look up the cadastral parcel under its centroid and
+    return the unique parcels (deduped by id) as rings of (lat, lon). These
+    become the real garden-plot boundaries. Misses (water/road centroids,
+    unmapped parcels) are silently skipped.
+    """
+    seen = set()
+    rings = []
+    print(f"Fetching GUGiK parcels for {len(buildings)} buildings "
+          f"(cache: {GUGIK_CACHE_DIR}) ...")
+    for b in buildings:
+        coords = b["coords"]
+        lat = sum(c[0] for c in coords) / len(coords)
+        lon = sum(c[1] for c in coords) / len(coords)
+        parsed = parse_uldk_polygon(uldk_parcel_at(lat, lon))
+        if not parsed:
+            continue
+        pid, ring = parsed
+        if pid in seen:
+            continue
+        seen.add(pid)
+        rings.append(ring)
+    print(f"  unique parcels: {len(rings)}")
+    return rings
 
 
 # ---------------------------------------------------------------------------
@@ -496,7 +603,18 @@ def to_local_path(coords, center_lat, center_lon):
             for x, z in (latlon_to_local(la, lo, center_lat, center_lon) for la, lo in coords)]
 
 
-def build_world(cfg, osm, heights, cols, rows, center_elev, backdrop=None):
+def polygon_area_m2(path):
+    """Absolute shoelace area (m²) of a ring given as local [x, z] pairs."""
+    a = 0.0
+    n = len(path)
+    for i in range(n):
+        x1, z1 = path[i]
+        x2, z2 = path[(i + 1) % n]
+        a += x1 * z2 - x2 * z1
+    return abs(a) / 2.0
+
+
+def build_world(cfg, osm, heights, cols, rows, center_elev, backdrop=None, parcels=None):
     lat, lon = cfg["lat"], cfg["lon"]
 
     buildings = []
@@ -541,6 +659,20 @@ def build_world(cfg, osm, heights, cols, rows, center_elev, backdrop=None):
             "kind": kind,
             "height": round(parse_height_m(bar["tags"].get("height")) or default_h, 2),
         })
+    # Real GUGiK cadastral parcels (only those containing a building) become
+    # garden-plot fences — the authentic plot borders OSM lacks. Big rural/field
+    # parcels are skipped (max_plot_area, from config) — they aren't fenced.
+    if parcels:
+        max_area = cfg.get("max_plot_area", MAX_PLOT_AREA_M2)
+        for ring in parcels:
+            local = to_local_path(ring, lat, lon)
+            if polygon_area_m2(local) > max_area:
+                continue
+            barriers.append({
+                "path": local,
+                "kind": "fence",
+                "height": PARCEL_FENCE_HEIGHT,
+            })
 
     power_lines = [{
         "path": to_local_path(p["coords"], lat, lon),
@@ -606,8 +738,9 @@ def main(argv=None):
     osm = parse_osm()
     heights, cols, rows, center_elev = sample_dem(bbox, cfg["lat"])
     backdrop = sample_backdrop(cfg["lat"], cfg["lon"], BACKDROP_HALF_M, BACKDROP_RESOLUTION)
+    parcels = fetch_building_parcels(osm.buildings) if cfg["fetch_parcels"] else None
 
-    world = build_world(cfg, osm, heights, cols, rows, center_elev, backdrop)
+    world = build_world(cfg, osm, heights, cols, rows, center_elev, backdrop, parcels)
 
     out = cfg["output"]
     out.parent.mkdir(parents=True, exist_ok=True)

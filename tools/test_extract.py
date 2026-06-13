@@ -17,6 +17,7 @@ from extract_world import (
     compute_bbox,
     latlon_to_local,
     parse_height_m,
+    parse_uldk_polygon,
     road_surface,
 )
 
@@ -187,6 +188,47 @@ class TestBarriersAndPower:
         world = build_world(self.CFG, _empty_osm(), np.zeros((2, 2)), 2, 2, 0.0)
         assert world["barriers"] == []
         assert world["powerLines"] == []
+
+    def test_small_parcel_becomes_fence_barrier(self):
+        # A small plot (~300 m²) under the default 2000 m² cap → a fence barrier.
+        ring = [(52.0, 17.0), (52.0, 17.0002), (51.9998, 17.0002), (51.9998, 17.0)]
+        world = build_world(self.CFG, _empty_osm(), np.zeros((2, 2)), 2, 2, 0.0, parcels=[ring])
+        assert len(world["barriers"]) == 1
+        assert world["barriers"][0]["kind"] == "fence"
+        assert world["barriers"][0]["height"] == 0.9
+        assert len(world["barriers"][0]["path"]) == 4
+
+    def test_big_parcel_is_skipped(self):
+        # A ~7600 m² plot exceeds the default 2000 m² cap → no fence.
+        ring = [(52.0, 17.0), (52.0, 17.001), (51.999, 17.001), (51.999, 17.0)]
+        world = build_world(self.CFG, _empty_osm(), np.zeros((2, 2)), 2, 2, 0.0, parcels=[ring])
+        assert world["barriers"] == []
+
+    def test_max_plot_area_is_configurable(self):
+        ring = [(52.0, 17.0), (52.0, 17.001), (51.999, 17.001), (51.999, 17.0)]
+        cfg = {**self.CFG, "max_plot_area": 10000}  # raise the cap → kept
+        world = build_world(cfg, _empty_osm(), np.zeros((2, 2)), 2, 2, 0.0, parcels=[ring])
+        assert len(world["barriers"]) == 1
+
+
+class TestUldkParsing:
+    OK = "0\nSRID=4326;POLYGON((17.2143 52.4844,17.2146 52.4844,17.2146 52.4847,17.2143 52.4844))|302112_5.0012.51/21"
+
+    def test_parses_id_and_latlon_ring(self):
+        pid, ring = parse_uldk_polygon(self.OK)
+        assert pid == "302112_5.0012.51/21"
+        # WKT "lon lat" → stored as (lat, lon).
+        assert ring[0] == pytest.approx((52.4844, 17.2143))
+        assert len(ring) == 4
+
+    @pytest.mark.parametrize("resp", [
+        None,
+        "",
+        "1\n",                       # status != 0 (not found)
+        "0\nSRID=4326;POINT(17 52)",  # no polygon ring
+    ])
+    def test_bad_responses_return_none(self, resp):
+        assert parse_uldk_polygon(resp) is None
 
 
 class TestBackdrop:

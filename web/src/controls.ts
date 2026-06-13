@@ -49,6 +49,10 @@ export interface PanelBindings {
   worldName: string;
   lat: number;
   windDirDeg: number;
+  /** Initial visibility of the (procedural) power lines toggle. */
+  powerLines: boolean;
+  /** Initial visibility of the plot-border / fence toggle. */
+  borders: boolean;
   quality: QualityInitial;
   setHours(h: number): void;
   setDayOfYear(d: number): void;
@@ -57,6 +61,8 @@ export interface PanelBindings {
   setLook(m: LookMode): void;
   setWeather(k: WeatherKind): void;
   setLabels(b: boolean): void;
+  setPowerLines(b: boolean): void;
+  setBorders(b: boolean): void;
   setWindDirDeg(deg: number): void;
   setWindBase(v: number): void;
   setFogScale(v: number): void;
@@ -205,15 +211,25 @@ export class ControlPanel {
       this.el.sun.innerHTML = `<span class="su-row">🌑 polar night — sun never rises</span>`;
       return;
     }
-    const row = (label: string, a: number | null, b: number | null) =>
-      `<span class="su-row"><span>${label}</span><span>${fmtEvent(a)} – ${fmtEvent(b)}</span></span>`;
+    // A clickable hour: jumps the clock there. Null times aren't clickable.
+    const go = (h: number | null, txt: string): string =>
+      h === null ? txt : `<a class="su-go" data-h="${h}">${txt}</a>`;
+    // Single-instant row (sunrise/sunset): name + time both jump to it.
+    const instant = (label: string, t: number | null): string =>
+      `<span class="su-row"><span>${go(t, label)}</span><span>${go(t, fmtEvent(t))}</span></span>`;
+    // Period row: the name jumps to the period's CENTRE; start/end jump to each.
+    const period = (label: string, a: number | null, b: number | null): string => {
+      const center = a !== null && b !== null ? (a + b) / 2 : (a ?? b);
+      return `<span class="su-row"><span>${go(center, label)}</span>` +
+        `<span>${go(a, fmtEvent(a))} – ${go(b, fmtEvent(b))}</span></span>`;
+    };
     this.el.sun.innerHTML =
-      `<span class="su-row"><span>🌅 sunrise</span><span>${fmtEvent(e.sunrise)}</span></span>` +
-      `<span class="su-row"><span>🌇 sunset</span><span>${fmtEvent(e.sunset)}</span></span>` +
-      row("🟡 golden AM", e.goldenMorning?.[0] ?? null, e.goldenMorning?.[1] ?? null) +
-      row("🟡 golden PM", e.goldenEvening?.[0] ?? null, e.goldenEvening?.[1] ?? null) +
-      row("🔵 blue AM", e.blueMorning?.[0] ?? null, e.blueMorning?.[1] ?? null) +
-      row("🔵 blue PM", e.blueEvening?.[0] ?? null, e.blueEvening?.[1] ?? null);
+      instant("🌅 sunrise", e.sunrise) +
+      instant("🌇 sunset", e.sunset) +
+      period("🟡 golden AM", e.goldenMorning?.[0] ?? null, e.goldenMorning?.[1] ?? null) +
+      period("🟡 golden PM", e.goldenEvening?.[0] ?? null, e.goldenEvening?.[1] ?? null) +
+      period("🔵 blue AM", e.blueMorning?.[0] ?? null, e.blueMorning?.[1] ?? null) +
+      period("🔵 blue PM", e.blueEvening?.[0] ?? null, e.blueEvening?.[1] ?? null);
   }
 
   private initQuality(): void {
@@ -231,6 +247,8 @@ export class ControlPanel {
     set("#c-cloudshadow", q.cloudShadows);
     set("#c-shadow", String(q.shadow));
     set("#c-adaptive", q.adaptive);
+    set("#c-power", this.b.powerLines);
+    set("#c-borders", this.b.borders);
     this.el.fog.value = String(Math.round(q.fogScale * 100));
     this.el.windDir.value = String(Math.round(this.b.windDirDeg));
     // windStr is synced from live wind.base by update() once the panel opens.
@@ -251,6 +269,17 @@ export class ControlPanel {
     on("#c-look", "change", (e) => b.setLook(e.value as LookMode));
     on("#c-weather", "change", (e) => b.setWeather(e.value as WeatherKind));
     on("#c-labels", "change", (e) => b.setLabels(e.checked));
+    on("#c-power", "change", (e) => b.setPowerLines(e.checked));
+    on("#c-borders", "change", (e) => b.setBorders(e.checked));
+
+    // Click a sun-time (or a period's name → its centre) to time-travel there.
+    this.el.sun.addEventListener("click", (e) => {
+      const t = (e.target as HTMLElement).closest("[data-h]") as HTMLElement | null;
+      if (t?.dataset.h) {
+        b.setHours(parseFloat(t.dataset.h));
+        this.el.hour.value = t.dataset.h; // reflect immediately, before next sync
+      }
+    });
     on("#c-winddir", "input", (e) => b.setWindDirDeg(parseFloat(e.value)));
     on("#c-windstr", "input", (e) => b.setWindBase(parseFloat(e.value) / 100));
     on("#c-fog", "input", (e) => b.setFogScale(parseFloat(e.value) / 100));
@@ -312,6 +341,8 @@ export class ControlPanel {
       <label>Weather
         <select id="c-weather">${opt(["clear", "rain", "snow"])}</select></label>
       <label class="ck"><input type="checkbox" id="c-labels"> Place &amp; street labels (L)</label>
+      <label class="ck"><input type="checkbox" id="c-power"> Power lines</label>
+      <label class="ck"><input type="checkbox" id="c-borders"> Plot borders / fences</label>
 
       <div class="grp">Wind</div>
       <label>Direction <input type="range" id="c-winddir" min="0" max="360" step="1" value="0"></label>
@@ -357,6 +388,8 @@ export class ControlPanel {
       #panel .map { margin: 10px 0 4px; }
       #panel .sun { display: flex; flex-direction: column; gap: 1px; font-size: 11px; }
       #panel .su-row { display: flex; justify-content: space-between; opacity: 0.85; }
+      #panel .su-go { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px; }
+      #panel .su-go:hover { color: #ffd98a; opacity: 1; }
       #panel .grp { margin: 12px 0 4px; font-size: 10px; letter-spacing: 0.08em;
                     text-transform: uppercase; opacity: 0.5; }
       #panel label { display: flex; align-items: center; justify-content: space-between;

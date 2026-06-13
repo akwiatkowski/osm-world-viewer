@@ -647,3 +647,29 @@ export function particleTexture(): THREE.Texture {
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
+
+/**
+ * Soft light pool laid flat on the ground beneath a lit window at night —
+ * the "inverted shadow". The gradient centre is pushed toward the near edge
+ * (v ≈ 0.32, the wall side) so the brightest patch sits just outside the sill
+ * and the glow tails off into the yard, the way real spill-light falls. White
+ * here; the material tints it warm tungsten. Squared-off alpha keeps a soft
+ * edge with no hard ring under additive blending.
+ */
+export function windowGlowTexture(): THREE.Texture {
+  const size = 128;
+  const [canvas, ctx] = makeCanvas(size);
+  const cx = size / 2;
+  const cy = size * 0.32;
+  const r = size * 0.62;
+  const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+  grad.addColorStop(0.0, "rgba(255,255,255,1)");
+  grad.addColorStop(0.35, "rgba(255,255,255,0.55)");
+  grad.addColorStop(0.7, "rgba(255,255,255,0.16)");
+  grad.addColorStop(1.0, "rgba(255,255,255,0)");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}

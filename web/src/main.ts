@@ -72,12 +72,14 @@ async function init(): Promise<void> {
   const reeds = buildReeds(world, (x, z) => terrain.heightAt(x, z));
   scene.add(reeds.group);
 
-  // Property boundaries: fences, walls, hedges (walls/fences also collide).
+  // Property boundaries: fences, walls, hedges (only walls collide).
   const fences = buildFences(world, (x, z) => terrain.heightAt(x, z));
   scene.add(fences.group);
 
-  // Overhead power lines: poles + catenary wires.
-  scene.add(buildPowerLines(world, (x, z) => terrain.heightAt(x, z)));
+  // Overhead power lines: poles + catenary wires (procedural fallback when OSM
+  // maps none). Togglable in the panel.
+  const power = buildPowerLines(world, (x, z) => terrain.heightAt(x, z));
+  scene.add(power.group);
 
   // Floating place & street labels (hidden until toggled with L / panel).
   const labels = buildLabels(world, (x, z) => terrain.heightAt(x, z));
@@ -86,6 +88,8 @@ async function init(): Promise<void> {
   const dayNight = new DayNight(scene, renderer, world.lat);
   // High enough to cross bloom's 1.0 luminance threshold at night exposure.
   dayNight.addNightEmissive(buildings.litGlass, 3.5);
+  // Warm light pools on the ground under lit windows — the "inverted shadows".
+  dayNight.addNightGlow(buildings.windowGlow.mat, 0.9, buildings.windowGlow.mesh);
 
   const lamps = buildLamps(world, (x, z) => terrain.heightAt(x, z), dayNight);
   scene.add(lamps.group);
@@ -100,7 +104,8 @@ async function init(): Promise<void> {
   // --- Physics ----------------------------------------------------------------
   const physics = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
   buildStaticColliders(physics, terrain.colliderData(), { vertices: buildings.colliderVertices, indices: buildings.colliderIndices }, vegetation.treeColliders);
-  // Walls + fences block movement (hedges are passable, so excluded upstream).
+  // Only walls block movement (fences/plot borders + hedges are passable, so
+  // excluded upstream — keeps the panel "borders" toggle from leaving ghosts).
   if (fences.colliderIndices.length > 0) {
     physics.createCollider(RAPIER.ColliderDesc.trimesh(fences.colliderVertices, fences.colliderIndices));
   }
@@ -217,6 +222,8 @@ async function init(): Promise<void> {
     worldName: world.name,
     lat: world.lat,
     windDirDeg: THREE.MathUtils.radToDeg(wind.direction),
+    powerLines: power.group.visible,
+    borders: true,
     quality: { dpr: renderer.getPixelRatio(), ao: true, bloom: 0.55, godRays: true, mist: true, cloudShadows: true, shadow: 4096, fogScale: 1, adaptive: false },
     setHours: (h) => { hours = h; },
     setDayOfYear: (d) => { applyDay(d); },
@@ -225,6 +232,8 @@ async function init(): Promise<void> {
     setLook: (m) => { lookIdx = LOOK_MODES.indexOf(m); setLook(m); },
     setWeather: (k) => { weather.set(k); },
     setLabels: (b) => { labels.setVisible(b); },
+    setPowerLines: (b) => { power.group.visible = b; },
+    setBorders: (b) => { fences.setBordersVisible(b); },
     setWindDirDeg: (deg) => wind.setDirection(THREE.MathUtils.degToRad(deg)),
     setWindBase: (v) => wind.setBase(v),
     setFogScale: (v) => { dayNight.fogScale = v; },

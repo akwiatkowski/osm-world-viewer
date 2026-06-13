@@ -33,6 +33,42 @@ const SOFFIT_TINT = new THREE.Color(0xd8cdb4);
 const PLINTH_TINT = new THREE.Color(0x76726b);
 /** Sooty chimney cap. */
 const CHIMNEY_CAP_TINT = new THREE.Color(0x4a4644);
+/** Galvanized steel for gutters + downpipes (ocynk — the rural default). */
+const GALV = new THREE.Color(0x9aa0a8);
+
+/**
+ * Rectangular beam (box) from a to b with cross-section half-extents hw1 along
+ * e1 and hw2 along e2 (both unit vectors). Six flat-shaded quads. Used for
+ * gutters (horizontal along an eave) and downpipes (vertical at a corner);
+ * the galvanized material is DoubleSide so quad winding is forgiving.
+ */
+function addBeam(
+  builder: GeoBuilder,
+  ax: number, ay: number, az: number,
+  bx: number, by: number, bz: number,
+  e1: THREE.Vector3, e2: THREE.Vector3,
+  hw1: number, hw2: number,
+  color: THREE.Color,
+): void {
+  const corner = (px: number, py: number, pz: number, s1: number, s2: number): number[] => [
+    px + e1.x * s1 * hw1 + e2.x * s2 * hw2,
+    py + e1.y * s1 * hw1 + e2.y * s2 * hw2,
+    pz + e1.z * s1 * hw1 + e2.z * s2 * hw2,
+    0, 0,
+  ];
+  const aPP = corner(ax, ay, az, 1, 1), aPM = corner(ax, ay, az, 1, -1);
+  const aMM = corner(ax, ay, az, -1, -1), aMP = corner(ax, ay, az, -1, 1);
+  const bPP = corner(bx, by, bz, 1, 1), bPM = corner(bx, by, bz, 1, -1);
+  const bMM = corner(bx, by, bz, -1, -1), bMP = corner(bx, by, bz, -1, 1);
+  const n = new THREE.Vector3();
+  builder.quad(aPM, aPP, bPP, bPM, n.copy(e1), color);
+  builder.quad(aMP, aMM, bMM, bMP, n.copy(e1).negate(), color);
+  builder.quad(aPP, aMP, bMP, bPP, n.copy(e2), color);
+  builder.quad(aMM, aPM, bPM, bMM, n.copy(e2).negate(), color);
+  const d = new THREE.Vector3(bx - ax, by - ay, bz - az).normalize();
+  builder.quad(aPP, aPM, aMM, aMP, n.copy(d).negate(), color);
+  builder.quad(bPP, bMP, bMM, bPM, n.copy(d), color);
+}
 
 /** Append-only triangle soup builder shared by walls/roofs/collider. */
 class GeoBuilder {
@@ -215,6 +251,7 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
   const brickWalls = new GeoBuilder();
   const tileRoofs = new GeoBuilder();
   const flatRoofs = new GeoBuilder();
+  const trim = new GeoBuilder(); // galvanized gutters + downpipes
 
   const windows: WindowSlot[] = [];
   const doors: DoorSlot[] = [];
@@ -568,6 +605,28 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
         tileRoofs.tri([x2, towerTop, z2, 0, 0], [x1, towerTop, z1, elen, 0], [tcx, apexY, tcz, elen / 2, side], up, roofTint);
       }
     }
+
+    // --- Gutters & downpipes (rynny) on pitched house/church roofs ----------
+    // A gutter beam hangs at each of the two long eaves (±short axis); a
+    // downpipe drops from every eave corner to the ground. Skipped on flat
+    // roofs and on barns/garages/industrial (rural sheds rarely have them).
+    if ((b.kind === "house" || b.kind === "church") && roof !== "flat") {
+      const Lv = new THREE.Vector3(L[0], 0, L[1]);
+      const Sv = new THREE.Vector3(S[0], 0, S[1]);
+      const up = new THREE.Vector3(0, 1, 0);
+      const gutterY = eaveY - 0.06;
+      const so = hs + 0.04; // hang just outboard of the eave edge
+      for (const sSign of [1, -1]) {
+        const mx = ocx + S[0] * sSign * so;
+        const mz = ocz + S[1] * sSign * so;
+        addBeam(trim, mx - L[0] * hl, gutterY, mz - L[1] * hl, mx + L[0] * hl, gutterY, mz + L[1] * hl, Sv, up, 0.07, 0.05, GALV);
+        for (const lSign of [1, -1]) {
+          const cxp = ocx + L[0] * hl * lSign + S[0] * so * sSign;
+          const czp = ocz + L[1] * hl * lSign + S[1] * so * sSign;
+          addBeam(trim, cxp, gutterY, czp, cxp, base + 0.3, czp, Lv, Sv, 0.035, 0.035, GALV);
+        }
+      }
+    }
   }
 
   // --- Assemble meshes ------------------------------------------------------
@@ -600,6 +659,19 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
     const offset = colliderPos.length / 3;
     colliderPos.push(...builder.positions);
     for (const idx of builder.indices) colliderIdx.push(idx + offset);
+  }
+
+  // Gutters + downpipes: one merged galvanized mesh for the whole town (+1
+  // draw call). Kept out of the collider soup — thin trim, not worth colliding.
+  const trimGeo = trim.toGeometry();
+  if (trimGeo) {
+    const trimMesh = new THREE.Mesh(
+      trimGeo,
+      new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.5, metalness: 0.6, side: THREE.DoubleSide }),
+    );
+    trimMesh.castShadow = true;
+    trimMesh.receiveShadow = true;
+    group.add(trimMesh);
   }
 
   // --- Window + door instances ----------------------------------------------

@@ -740,9 +740,12 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     group.add(mesh);
-    // Mirror into the collider soup.
+    // Mirror into the collider soup. Element-wise, not `push(...positions)`:
+    // a big town tile holds hundreds of thousands of floats per material, and
+    // spreading that many args overflows V8's call-argument stack (RangeError:
+    // Maximum call stack size exceeded). Same reason the index copy loops.
     const offset = colliderPos.length / 3;
-    colliderPos.push(...builder.positions);
+    for (const p of builder.positions) colliderPos.push(p);
     for (const idx of builder.indices) colliderIdx.push(idx + offset);
   }
 

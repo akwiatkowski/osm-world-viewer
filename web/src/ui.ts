@@ -9,6 +9,8 @@ export class Hud {
   private readonly fps: HTMLElement;
   private frames = 0;
   private lastFpsUpdate = 0;
+  /** Most recent measured FPS — read by the control panel readout. */
+  lastFps = 0;
 
   constructor(worldName: string) {
     const root = document.createElement("div");
@@ -22,7 +24,7 @@ export class Hud {
       </div>
       <div class="panel bottom-left help">
         <b>WASD</b> move · <b>Shift</b> run · <b>Space</b> jump · <b>mouse</b> look (click to lock)<br>
-        <b>F</b> fly (Space/Ctrl up·down) · <b>C</b> weather · <b>N</b> season · <b>P</b> pause time · <b>[ ]</b> time speed · <b>1–4</b> morning/noon/dusk/night · <b>M</b> minimap zoom
+        <b>F</b> fly (Space/Ctrl up·down) · <b>C</b> weather · <b>N</b> season · <b>P</b> pause time · <b>[ ]</b> time speed · <b>1–4</b> morning/noon/dusk/night · <b>G</b> look · <b>M</b> minimap zoom · <b>Tab</b> panel
       </div>
       <div class="crosshair"></div>
     `;
@@ -66,7 +68,8 @@ export class Hud {
   tickFps(now: number): void {
     this.frames++;
     if (now - this.lastFpsUpdate > 1000) {
-      this.fps.textContent = `${Math.round((this.frames * 1000) / (now - this.lastFpsUpdate))} fps`;
+      this.lastFps = (this.frames * 1000) / (now - this.lastFpsUpdate);
+      this.fps.textContent = `${Math.round(this.lastFps)} fps`;
       this.frames = 0;
       this.lastFpsUpdate = now;
     }

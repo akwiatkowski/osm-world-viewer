@@ -7,6 +7,7 @@
 import * as THREE from "three";
 import { Sky } from "three/addons/objects/Sky.js";
 import { makeRng } from "./geometry";
+import { sunPosition, sunWorldDirection } from "./solar";
 import { cloudTexture, mistTexture } from "./textures";
 
 /**
@@ -53,8 +54,11 @@ export class DayNight {
   readonly sunDirection = new THREE.Vector3(0, 1, 0);
   /** Bright disc at the sun's position — the god-rays light source. */
   readonly sunMesh: THREE.Mesh;
-  /** 0 = cool grade (night), 0.5 = neutral, 1 = warm (golden hour). */
-  gradeWarmth = 0.5;
+  /** Multiplier on fog density — the panel lowers it (0 ≈ crystal clear) for
+   *  drone-style flythroughs of towns. */
+  fogScale = 1;
+  /** Dawn/dusk ground mist on/off (panel toggle; off keeps aerial shots clean). */
+  mistEnabled = true;
 
   private readonly sky: Sky;
   private readonly skyScene: THREE.Scene;
@@ -70,6 +74,11 @@ export class DayNight {
   private envTarget: THREE.WebGLRenderTarget | null = null;
   private lastEnvElevation = Infinity;
   private lastEnvOvercast = Infinity;
+  // Wind-driven cloud/mist drift accumulates here so changing wind direction
+  // pans the sheets smoothly instead of snapping the texture offset.
+  private readonly cloudOffset = new THREE.Vector2();
+  private readonly mistOffset = new THREE.Vector2();
+  private lastDriftTime = 0;
   private readonly nightEmissives: { mat: THREE.MeshStandardMaterial; intensity: number }[] = [];
 
   constructor(
@@ -199,41 +208,57 @@ export class DayNight {
     this.nightEmissives.push({ mat, intensity });
   }
 
+  /** Shared cloud-sheet drift offset — terrain reads it so cloud SHADOWS track
+   *  the visible clouds on the same wind. */
+  get cloudDrift(): THREE.Vector2 {
+    return this.cloudOffset;
+  }
+
+  /** Resize the sun's shadow map (panel quality knob / adaptive degrade). The
+   *  existing map is disposed so three reallocates at the new resolution. */
+  setShadowMapSize(size: number): void {
+    this.sun.shadow.mapSize.set(size, size);
+    this.sun.shadow.map?.dispose();
+    this.sun.shadow.map = null;
+  }
+
   /**
    * @param hours      time of day, 0..24
    * @param playerPos  shadow box + sky follow the player
    * @param overcast   0 = clear, 1 = heavy clouds (rain/snow weather)
    * @param time       elapsed seconds — drives cloud/mist drift
+   * @param windDir    unit wind direction (world XZ) — clouds + mist drift along it
+   * @param windStrength gust-modulated strength scaling the drift speed
    */
-  update(hours: number, playerPos: THREE.Vector3, overcast: number, time: number): void {
+  update(
+    hours: number,
+    playerPos: THREE.Vector3,
+    overcast: number,
+    time: number,
+    windDir: THREE.Vector2,
+    windStrength: number,
+  ): void {
     // --- Real solar position from time of day + day of year ---------------
-    // Declination: Earth's axial tilt projected onto the season (Cooper's
-    // approximation, ±0.5 deg — plenty for lighting). Solstices at the
-    // extremes: +23.44 deg in June, -23.44 deg in December.
-    const decl = THREE.MathUtils.degToRad(-23.44) * Math.cos((2 * Math.PI * (this.dayOfYear + 10)) / 365);
-    // Hour angle: 15 deg per hour from solar noon (equation of time and
-    // timezone offset ignored — in-game clock IS local solar time).
-    const H = THREE.MathUtils.degToRad((hours - 12) * 15);
-    const phi = THREE.MathUtils.degToRad(this.latitude);
-
-    // Standard horizontal-coordinate formulas (e.g. NOAA solar calculator).
-    const sinEl = Math.sin(phi) * Math.sin(decl) + Math.cos(phi) * Math.cos(decl) * Math.cos(H);
-    const elevation = Math.asin(THREE.MathUtils.clamp(sinEl, -1, 1));
-    // Azimuth from SOUTH, westward-positive; +PI converts to from-north CW.
-    const azS = Math.atan2(Math.sin(H), Math.cos(H) * Math.sin(phi) - Math.tan(decl) * Math.cos(phi));
-    const azimuth = azS + Math.PI; // 0 = north, PI/2 = east... clockwise
-
-    // ENU -> world: +X = east, -Z = north.
-    const cosEl = Math.cos(elevation);
-    const east = Math.sin(azimuth) * cosEl;
-    const north = Math.cos(azimuth) * cosEl;
-    const sunDir = new THREE.Vector3(east, Math.sin(elevation), -north);
+    // All the astronomy lives in solar.ts (pure + unit-tested); here we just
+    // turn it into a world-space direction the lights and sky follow.
+    const sunPos = sunPosition(this.dayOfYear, hours, this.latitude);
+    const d = sunWorldDirection(sunPos);
+    const sunDir = new THREE.Vector3(d.x, d.y, d.z);
     this.sunDirection.copy(sunDir);
 
     // Smooth ramps: daylight fades through dusk (elevation -5deg..+5deg).
-    const elevDeg = THREE.MathUtils.radToDeg(elevation);
+    const elevDeg = THREE.MathUtils.radToDeg(sunPos.elevation);
     this.dayFactor = THREE.MathUtils.smoothstep(elevDeg, -4, 8);
     this.nightFactor = 1 - THREE.MathUtils.smoothstep(elevDeg, -8, 2);
+
+    // How "golden" the moment is: a low BUT lit sun. 1 at the horizon, 0 by
+    // the time the sun climbs past ~25 deg. Drives the warm-sun / cool-fill
+    // split that makes sunrise and sunset read.
+    const lowSun = (1 - THREE.MathUtils.smoothstep(elevDeg, 2, 25)) * this.dayFactor;
+    // Blue hour: a bump while the sun sits just below the horizon (civil
+    // twilight, ~-6..-4 deg) — no direct sun, the world lit only by the deep
+    // blue sky dome.
+    const blueHour = THREE.MathUtils.smoothstep(elevDeg, -8, -5) * (1 - THREE.MathUtils.smoothstep(elevDeg, -4.5, 0));
 
     this.sky.material.uniforms.sunPosition.value.copy(sunDir);
     this.sky.material.uniforms.turbidity.value = 6 + overcast * 14;
@@ -256,18 +281,38 @@ export class DayNight {
     this.moon.position.copy(playerPos).addScaledVector(moonDir, 250);
     this.moon.target.position.copy(playerPos);
 
-    // Ambient: bright blue-ish day, deep blue night.
-    this.hemi.intensity = 0.18 + 0.5 * this.dayFactor * (1 - overcast * 0.4);
-    this.hemi.color.setHSL(0.6, 0.35, 0.55 + 0.2 * this.dayFactor);
-    this.hemi.groundColor.setHSL(0.25, 0.25, 0.12 + 0.18 * this.dayFactor);
+    // Ambient = the blue sky dome. A shadowed surface receives ONLY this fill
+    // (the directional sun is occluded by the shadow map), so SATURATING it
+    // toward deep blue at low sun is exactly what turns golden-hour shadows
+    // blue while the warm sun keeps the lit faces gold. The blue-ness rides on
+    // HUE + SATURATION, not brightness — kept dim enough that the sun still
+    // wins on lit surfaces (otherwise the whole scene just goes blue).
+    const skySat = Math.min(0.9, 0.3 + 0.45 * lowSun + 0.35 * blueHour);
+    const skyLum = 0.45 + 0.22 * this.dayFactor + 0.08 * blueHour;
+    this.hemi.color.setHSL(0.6, skySat, skyLum);
+    // Faint warm earth-bounce by day; neutral-cool otherwise.
+    this.hemi.groundColor.setHSL(0.09, 0.16 * this.dayFactor, 0.1 + 0.14 * this.dayFactor);
+    this.hemi.intensity = (0.14 + 0.42 * this.dayFactor + 0.22 * blueHour) * (1 - overcast * 0.4);
+
+    // IBL strength rides every frame (capture is throttled below). Pull it
+    // DOWN at low sun: the sky env carries the warm horizon, which would creep
+    // back into the shadows and undo the blue — let the cool hemi fill win.
+    this.scene.environmentIntensity = (0.22 + 0.5 * this.dayFactor) * (1 - 0.35 * lowSun);
 
     this.starsMat.opacity = this.nightFactor * (1 - overcast) * 0.9;
     this.stars.position.copy(playerPos);
 
     // Fog: bluish day haze, darker at night, thick when overcast.
     const fog = this.scene.fog as THREE.FogExp2;
-    fog.density = 0.0012 + overcast * 0.0045 + this.nightFactor * 0.0008;
+    // Altitude thinning: haze hugs the ground, so density falls off with the
+    // camera's height. Climbing (or droning) above the tile clears the air for
+    // crisp aerial shots — pairs with the panel's fog slider + drone preset.
+    const altThin = Math.exp(-Math.max(0, playerPos.y - 5) / 120);
+    fog.density = (0.0012 + overcast * 0.0045 + this.nightFactor * 0.0008) * this.fogScale * altThin;
     fog.color.setHSL(0.58, 0.25 * (1 - overcast), 0.12 + 0.55 * this.dayFactor * (1 - overcast * 0.45) + 0.18 * overcast * this.dayFactor);
+    // Aerial perspective: warm the haze toward the sun's color at low sun so
+    // sunrise/sunset distance glows golden instead of staying flat blue.
+    fog.color.lerp(this.sun.color, lowSun * 0.3 * (1 - overcast));
 
     this.renderer.toneMappingExposure = 0.45 + 0.6 * this.dayFactor;
 
@@ -275,9 +320,20 @@ export class DayNight {
       e.mat.emissiveIntensity = e.intensity * this.nightFactor;
     }
 
+    // --- Wind-driven drift for the cloud + mist sheets ---------------------
+    // Accumulate offset = ∫ windDir·speed·strength dt so direction changes pan
+    // smoothly. A small baseline keeps a lazy drift even in near-calm air.
+    const driftDt = THREE.MathUtils.clamp(time - this.lastDriftTime, 0, 0.1);
+    this.lastDriftTime = time;
+    const driftSpeed = 0.004 * (0.25 + windStrength);
+    this.cloudOffset.x += windDir.x * driftSpeed * driftDt;
+    this.cloudOffset.y += windDir.y * driftSpeed * driftDt;
+    this.mistOffset.x += windDir.x * driftSpeed * 2.4 * driftDt;
+    this.mistOffset.y += windDir.y * driftSpeed * 2.4 * driftDt;
+
     // --- Clouds: drift overhead, brighten by day, thicken with overcast ----
     this.clouds.position.set(playerPos.x, 280, playerPos.z);
-    this.cloudTex.offset.set(time * 0.0008, time * 0.0006);
+    this.cloudTex.offset.copy(this.cloudOffset);
     // Push fair-weather clouds into HDR (>1) so ACES tonemaps them BRIGHTER
     // than the sky — white puffs that actually read. Overcast pulls the
     // luminance down to storm-grey instead.
@@ -289,20 +345,17 @@ export class DayNight {
 
     // --- Ground mist: peaks at dawn/dusk (low but present sun) -------------
     this.mist.position.set(playerPos.x, 0.9, playerPos.z);
-    this.mistTex.offset.set(time * 0.0015, time * 0.001);
+    this.mistTex.offset.copy(this.mistOffset);
     const dawnDusk = THREE.MathUtils.smoothstep(elevDeg, -3, 5) * (1 - THREE.MathUtils.smoothstep(elevDeg, 7, 18));
     const mistLum = 0.55 + 0.4 * this.dayFactor;
     this.mistMat.color.setRGB(mistLum, mistLum * 1.01, mistLum * 1.03);
     this.mistMat.opacity = dawnDusk * 0.32;
-    this.mist.visible = this.mistMat.opacity > 0.01;
+    this.mist.visible = this.mistEnabled && this.mistMat.opacity > 0.01;
 
     // --- Sun disc (god-rays source) + time-of-day color grade -------------
     this.sunMesh.position.copy(playerPos).addScaledVector(sunDir, 4000);
     this.sunMesh.visible = elevDeg > -1 && overcast < 0.6;
     (this.sunMesh.material as THREE.MeshBasicMaterial).color.copy(this.sun.color);
-    // Warm at golden hour (low but lit sun), cool at night, neutral midday.
-    const golden = (1 - THREE.MathUtils.smoothstep(elevDeg, 2, 22)) * this.dayFactor;
-    this.gradeWarmth = THREE.MathUtils.clamp(0.5 + golden * 0.4 - (1 - this.dayFactor) * 0.35, 0, 1);
 
     // Environment (IBL) from the sky — expensive, so only when the sun
     // moved noticeably or the cloud cover changed (weather toggle).
@@ -315,7 +368,6 @@ export class DayNight {
       this.envTarget?.dispose();
       this.envTarget = this.pmrem.fromScene(this.skyScene, 0.04);
       this.scene.environment = this.envTarget.texture;
-      this.scene.environmentIntensity = 0.25 + 0.55 * this.dayFactor;
     }
   }
 }

@@ -7,13 +7,14 @@
 import RAPIER from "@dimforge/rapier3d-compat";
 import * as THREE from "three";
 import { buildBuildings } from "./buildings";
-import { createComposer } from "./effects";
+import { createComposer, type LookMode } from "./effects";
 import { buildLamps } from "./lamps";
 import { Minimap } from "./minimap";
 import { buildStaticColliders, Player } from "./player";
 import { buildReeds } from "./reeds";
 import { buildRoads } from "./roads";
-import { SEASONS } from "./season";
+import { ControlPanel } from "./controls";
+import { SEASONS, seasonForDay } from "./season";
 import { DayNight } from "./sky";
 import { Terrain } from "./terrain";
 import type { WorldData } from "./types";
@@ -21,6 +22,7 @@ import { Hud, showError } from "./ui";
 import { buildVegetation } from "./vegetation";
 import { buildWater } from "./water";
 import { Weather } from "./weather";
+import { Wind } from "./wind";
 
 const PHYSICS_DT = 1 / 60;
 
@@ -72,6 +74,11 @@ async function init(): Promise<void> {
 
   const weather = new Weather(scene);
 
+  // Shared wind: one direction + strength driving foliage sway, cloud/mist
+  // drift and rain/snow slant coherently. Panel will expose direction/strength.
+  const wind = new Wind();
+  wind.setDirection(2.4); // a default south-westerly-ish drift
+
   // --- Physics ----------------------------------------------------------------
   const physics = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
   buildStaticColliders(physics, terrain.colliderData(), { vertices: buildings.colliderVertices, indices: buildings.colliderIndices }, vegetation.treeColliders);
@@ -101,7 +108,7 @@ async function init(): Promise<void> {
   if (params.has("pitch")) player.pitch = parseFloat(params.get("pitch")!);
 
   // --- Post + HUD ---------------------------------------------------------------
-  const { composer, setGrade } = createComposer(renderer, scene, camera, dayNight.sunMesh);
+  const { composer, setLook, setAO, setBloom, setGodRays } = createComposer(renderer, scene, camera, dayNight.sunMesh);
   const hud = new Hud(world.name);
   const minimap = new Minimap(world.lat, world.lon);
 
@@ -109,22 +116,33 @@ async function init(): Promise<void> {
   let hours = params.has("hours") ? parseFloat(params.get("hours")!) : 10;
   let timeSpeed = 60; // game-seconds per real-second (x60: 1 game-min/sec)
   let timePaused = false;
+
+  // Color-grade look preset. The warm-light/blue-shadow split comes from the
+  // lighting; this just seasons it (G cycles; the panel owns it too).
+  const LOOK_MODES: LookMode[] = ["physical", "cinematic", "saturated"];
+  let lookIdx = Math.max(0, LOOK_MODES.indexOf(params.get("look") as LookMode));
+  setLook(LOOK_MODES[lookIdx]);
   const weatherParam = params.get("weather");
   if (weatherParam === "rain" || weatherParam === "snow") weather.set(weatherParam, true);
 
-  // Season drives the sun (solar declination) AND nature: foliage color,
-  // ground/canopy snow, and pond ice all repaint via applySeason().
+  // Date drives BOTH the sun (declination) and nature (interpolated foliage /
+  // snow / ice via seasonForDay). seasonIdx tracks the nearest keyframe for the
+  // N-key snap; ?season= or ?date= (day-of-year) pick the start.
   let seasonIdx = Math.max(0, SEASONS.findIndex((s) => s.name === params.get("season")));
-  const applySeason = (): void => {
-    const s = SEASONS[seasonIdx];
-    dayNight.dayOfYear = s.dayOfYear;
+  let dayOfYear = params.has("date") ? parseFloat(params.get("date")!) : SEASONS[seasonIdx].dayOfYear;
+  let seasonName = "summer";
+  const applyDay = (doy: number): void => {
+    dayOfYear = doy;
+    const s = seasonForDay(doy);
+    seasonName = s.name;
+    dayNight.dayOfYear = doy;
     terrain.setSeason(s);
     vegetation.setSeason(s);
     water.setSeason(s);
     reeds.setSeason(s);
   };
-  applySeason();
-  const status = () => hud.setStatus(weather.kind, timeSpeed, timePaused, SEASONS[seasonIdx].name, player.flying);
+  applyDay(dayOfYear);
+  const status = () => hud.setStatus(weather.kind, timeSpeed, timePaused, seasonName, player.flying);
 
   window.addEventListener("keydown", (e) => {
     switch (e.code) {
@@ -134,7 +152,7 @@ async function init(): Promise<void> {
         break;
       case "KeyN":
         seasonIdx = (seasonIdx + 1) % SEASONS.length;
-        applySeason();
+        applyDay(SEASONS[seasonIdx].dayOfYear);
         status();
         break;
       case "KeyF": // fly toggle handled in Player; refresh the HUD indicator
@@ -152,6 +170,10 @@ async function init(): Promise<void> {
         timeSpeed = Math.min(1920, timeSpeed * 2);
         status();
         break;
+      case "KeyG":
+        lookIdx = (lookIdx + 1) % LOOK_MODES.length;
+        setLook(LOOK_MODES[lookIdx]);
+        break;
       case "Digit1": hours = 7; break;
       case "Digit2": hours = 12; break;
       case "Digit3": hours = 18.5; break;
@@ -159,12 +181,57 @@ async function init(): Promise<void> {
     }
   });
 
-  window.addEventListener("resize", () => {
+  const resize = (): void => {
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
     renderer.setSize(window.innerWidth, window.innerHeight);
     composer.setSize(window.innerWidth, window.innerHeight);
+  };
+  window.addEventListener("resize", resize);
+
+  // --- Control panel (Tab) ----------------------------------------------------------
+  // Quality knobs the panel drives. Adaptive degrade flips these on a sustained
+  // sub-5-fps stall when enabled (emergency floor, Olek's spec).
+  let adaptive = false;
+  let cloudShadows = true;
+  const canvas = renderer.domElement;
+  const panel = new ControlPanel({
+    worldName: world.name,
+    lat: world.lat,
+    windDirDeg: THREE.MathUtils.radToDeg(wind.direction),
+    quality: { dpr: renderer.getPixelRatio(), ao: true, bloom: 0.55, godRays: true, mist: true, cloudShadows: true, shadow: 4096, fogScale: 1, adaptive: false },
+    setHours: (h) => { hours = h; },
+    setDayOfYear: (d) => { applyDay(d); status(); },
+    setSpeed: (s) => { timeSpeed = THREE.MathUtils.clamp(s, 1, 3600); status(); },
+    setPaused: (p) => { timePaused = p; status(); },
+    setLook: (m) => { lookIdx = LOOK_MODES.indexOf(m); setLook(m); },
+    setWeather: (k) => { weather.set(k); status(); },
+    setWindDirDeg: (deg) => wind.setDirection(THREE.MathUtils.degToRad(deg)),
+    setWindBase: (v) => wind.setBase(v),
+    setFogScale: (v) => { dayNight.fogScale = v; },
+    setDpr: (v) => { renderer.setPixelRatio(v); resize(); },
+    setAO: (b) => setAO(b),
+    setBloom: (v) => setBloom(v),
+    setGodRays: (b) => setGodRays(b),
+    setMist: (b) => { dayNight.mistEnabled = b; },
+    setCloudShadows: (b) => { cloudShadows = b; },
+    setShadow: (size) => dayNight.setShadowMapSize(size),
+    setAdaptive: (b) => { adaptive = b; },
+    onOpenChange: (open) => {
+      player.setInputEnabled(!open);
+      if (open) document.exitPointerLock();
+      else canvas.requestPointerLock?.();
+    },
   });
+  // Adaptive-degrade ladder: each step is tried once on a sustained stall.
+  let stallTime = 0;
+  const degradeLadder: (() => void)[] = [
+    () => { renderer.setPixelRatio(1); resize(); },
+    () => setAO(false),
+    () => dayNight.setShadowMapSize(2048),
+    () => setGodRays(false),
+    () => setBloom(0),
+  ];
 
   // --- Loop -------------------------------------------------------------------------
   let accumulator = 0;
@@ -190,10 +257,16 @@ async function init(): Promise<void> {
       hours = (hours + (dt * timeSpeed) / 3600) % 24;
     }
 
-    dayNight.update(hours, player.position, weather.overcast, elapsed);
+    wind.update(elapsed);
+    dayNight.update(hours, player.position, weather.overcast, elapsed, wind.dir, wind.strength);
+    // Cloud shadows: subtle, only with sun up + clear-ish sky, tracking the
+    // cloud sheet's drift. Off when toggled or under overcast (already grey).
+    const cloudShadowStrength = cloudShadows ? dayNight.dayFactor * (1 - weather.overcast) * 0.22 : 0;
+    terrain.setCloudShadow(cloudShadowStrength, dayNight.cloudDrift);
     lamps.update(player.position, dayNight.nightFactor);
-    weather.update(dt, elapsed, camera.position);
+    weather.update(dt, elapsed, camera.position, wind.dir, wind.strength);
     vegetation.update(elapsed, camera.position);
+    vegetation.setWind(wind.dir, wind.strength);
     // Leaf backlight: sun travel direction (sun→scene) in view space.
     camera.updateMatrixWorld();
     sunTravelView.copy(dayNight.sunDirection).negate().transformDirection(camera.matrixWorldInverse);
@@ -204,7 +277,31 @@ async function init(): Promise<void> {
     hud.setTime(hours);
     hud.tickFps(now);
     minimap.update(player.position, player.yaw, now);
-    setGrade(dayNight.gradeWarmth);
+
+    panel.update({
+      hours,
+      fps: hud.lastFps,
+      dayOfYear,
+      timeSpeed,
+      paused: timePaused,
+      look: LOOK_MODES[lookIdx],
+      weather: weather.kind,
+      seasonName,
+      windBase: wind.base,
+    });
+
+    // Adaptive emergency degrade: a full second below 5 fps tries the next
+    // quality step down (only while enabled; never recovers upward yet).
+    if (adaptive && hud.lastFps > 0 && hud.lastFps < 5) {
+      stallTime += dt;
+      if (stallTime > 1 && degradeLadder.length) {
+        degradeLadder.shift()!();
+        stallTime = 0;
+      }
+    } else {
+      stallTime = 0;
+    }
+
     composer.render(dt);
   });
 

@@ -24,6 +24,8 @@ export class Player {
   pitch = 0;
   /** Free-fly (noclip) toggle — F. Public so the HUD can show the mode. */
   flying = false;
+  /** When false (control panel open), movement keys are ignored + cleared. */
+  private inputEnabled = true;
   private vy = 0;
   private readonly keys = new Set<string>();
   private readonly body: RAPIER.RigidBody;
@@ -51,6 +53,8 @@ export class Player {
     this.controller.setApplyImpulsesToDynamicBodies(false);
 
     window.addEventListener("keydown", (e) => {
+      // Ignore movement keys while the control panel owns the keyboard.
+      if (!this.inputEnabled) return;
       if (e.code === "Space") e.preventDefault();
       // Edge-triggered toggle (ignore auto-repeat while held).
       if (e.code === "KeyF" && !e.repeat) this.flying = !this.flying;
@@ -64,6 +68,12 @@ export class Player {
       this.yaw -= e.movementX * 0.0022;
       this.pitch = THREE.MathUtils.clamp(this.pitch - e.movementY * 0.0022, -1.52, 1.52);
     });
+  }
+
+  /** Enable/disable movement input (the control panel grabs it while open). */
+  setInputEnabled(enabled: boolean): void {
+    this.inputEnabled = enabled;
+    if (!enabled) this.keys.clear();
   }
 
   /** Fixed-timestep physics update; call from the accumulator loop. */

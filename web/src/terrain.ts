@@ -48,10 +48,14 @@ export class Terrain {
    */
   readonly waterLevels: (number | null)[];
 
-  /** Season uniforms shared with the ground material's shader patch. */
+  /** Season + cloud-shadow uniforms shared with the ground shader patch. */
   private readonly seasonUniforms = {
     uSnow: { value: 0 },
     uGroundTint: { value: new THREE.Color(1, 1, 1) },
+    /** Cloud-shadow darkening strength (0 = off; day-/weather-/panel-gated). */
+    uCloudShadow: { value: 0 },
+    /** Scroll offset for the cloud-shadow noise — shares the cloud drift. */
+    uCloudShadowOffset: { value: new THREE.Vector2() },
   };
 
   constructor(world: WorldData) {
@@ -272,20 +276,66 @@ export class Terrain {
    * so snow is applied uniformly rather than slope-masked.
    */
   private patchSeasonShader(mat: THREE.MeshStandardMaterial): void {
-    mat.customProgramCacheKey = () => "terrain-season";
+    mat.customProgramCacheKey = () => "terrain-season-cloudshadow";
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.uSnow = this.seasonUniforms.uSnow;
       shader.uniforms.uGroundTint = this.seasonUniforms.uGroundTint;
+      shader.uniforms.uCloudShadow = this.seasonUniforms.uCloudShadow;
+      shader.uniforms.uCloudShadowOffset = this.seasonUniforms.uCloudShadowOffset;
+
+      // Carry world XZ to the fragment shader so cloud shadows are anchored in
+      // the world (they drift over the ground, not with the camera).
+      shader.vertexShader = shader.vertexShader
+        .replace("#include <common>", "#include <common>\nvarying vec2 vCloudXZ;")
+        .replace(
+          "#include <begin_vertex>",
+          "#include <begin_vertex>\nvCloudXZ = (modelMatrix * vec4(transformed, 1.0)).xz;",
+        );
+
       shader.fragmentShader = shader.fragmentShader
-        .replace("#include <common>", "#include <common>\nuniform float uSnow;\nuniform vec3 uGroundTint;")
+        .replace(
+          "#include <common>",
+          `#include <common>
+          uniform float uSnow;
+          uniform vec3 uGroundTint;
+          uniform float uCloudShadow;
+          uniform vec2 uCloudShadowOffset;
+          varying vec2 vCloudXZ;
+          // Cheap 2-octave value noise for soft, broad cloud-shadow patches.
+          float csHash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+          float csNoise(vec2 p){
+            vec2 i = floor(p); vec2 f = fract(p);
+            vec2 u = f * f * (3.0 - 2.0 * f);
+            float a = csHash(i), b = csHash(i + vec2(1.0, 0.0));
+            float c = csHash(i + vec2(0.0, 1.0)), d = csHash(i + vec2(1.0, 1.0));
+            return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+          }`,
+        )
         .replace(
           "#include <color_fragment>",
           `#include <color_fragment>
           diffuseColor.rgb *= uGroundTint;
           // Snow is a cool near-white; mixing (not adding) keeps it from blowing out.
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.90, 0.93, 0.97), uSnow);`,
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.90, 0.93, 0.97), uSnow);
+          {
+            // ~250 m features drifting on the wind; only the darker lobes read
+            // as shadow (smoothstep gap), kept subtle by uCloudShadow.
+            vec2 cp = vCloudXZ * 0.004 + uCloudShadowOffset * 6.0;
+            float cl = 0.6 * csNoise(cp) + 0.4 * csNoise(cp * 2.1 + 5.3);
+            float shadow = smoothstep(0.45, 0.75, cl);
+            diffuseColor.rgb *= 1.0 - shadow * uCloudShadow;
+          }`,
         );
     };
+  }
+
+  /**
+   * Drive the drifting cloud shadows. @param strength peak darkening (0 = off),
+   * @param offset shared cloud-drift offset so shadows track the cloud sheet.
+   */
+  setCloudShadow(strength: number, offset: THREE.Vector2): void {
+    this.seasonUniforms.uCloudShadow.value = strength;
+    this.seasonUniforms.uCloudShadowOffset.value.copy(offset);
   }
 
   /** Repaint the ground for the given season (instant — just uniforms). */

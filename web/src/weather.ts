@@ -77,8 +77,14 @@ export class Weather {
     if (immediate) this.overcast = kind === "clear" ? 0 : kind === "rain" ? 1 : 0.8;
   }
 
-  update(dt: number, time: number, cameraPos: THREE.Vector3): void {
+  update(dt: number, time: number, cameraPos: THREE.Vector3, windDir: THREE.Vector2, windStrength: number): void {
     const target = this.kind === "clear" ? 0 : this.kind === "rain" ? 1 : 0.8;
+    // Lateral fall speed (m/s) from the shared wind: heavy slant on rain,
+    // a gentle nudge on tumbling snow.
+    const rainSlantX = windDir.x * windStrength * 9;
+    const rainSlantZ = windDir.y * windStrength * 9;
+    const snowDriftX = windDir.x * windStrength * 2.2;
+    const snowDriftZ = windDir.y * windStrength * 2.2;
     // ~2 s ramp toward the target overcast level.
     this.overcast += (target - this.overcast) * Math.min(1, dt * 0.5);
 
@@ -97,8 +103,8 @@ export class Weather {
       const pos = this.rain.geometry.getAttribute("position") as THREE.BufferAttribute;
       const arr = pos.array as Float32Array;
       for (let i = 0; i < RAIN_COUNT; i++) {
-        arr[i * 3] = wrap(arr[i * 3] - dxCam);
-        arr[i * 3 + 2] = wrap(arr[i * 3 + 2] - dzCam);
+        arr[i * 3] = wrap(arr[i * 3] - dxCam + rainSlantX * dt);
+        arr[i * 3 + 2] = wrap(arr[i * 3 + 2] - dzCam + rainSlantZ * dt);
         arr[i * 3 + 1] -= this.rainVel[i] * dt;
         if (arr[i * 3 + 1] < -4) arr[i * 3 + 1] += BOX + 4;
       }
@@ -111,9 +117,9 @@ export class Weather {
       const arr = pos.array as Float32Array;
       for (let i = 0; i < SNOW_COUNT; i++) {
         arr[i * 3 + 1] -= (1.2 + Math.sin(this.snowPhase[i]) * 0.3) * dt;
-        // Lateral drift makes flakes tumble instead of falling in lanes.
-        arr[i * 3] = wrap(arr[i * 3] - dxCam + Math.sin(time * 0.8 + this.snowPhase[i]) * dt * 0.8);
-        arr[i * 3 + 2] = wrap(arr[i * 3 + 2] - dzCam + Math.cos(time * 0.6 + this.snowPhase[i] * 1.7) * dt * 0.6);
+        // Tumble (per-flake) + a gentle shared wind drift.
+        arr[i * 3] = wrap(arr[i * 3] - dxCam + (Math.sin(time * 0.8 + this.snowPhase[i]) * 0.8 + snowDriftX) * dt);
+        arr[i * 3 + 2] = wrap(arr[i * 3 + 2] - dzCam + (Math.cos(time * 0.6 + this.snowPhase[i] * 1.7) * 0.6 + snowDriftZ) * dt);
         if (arr[i * 3 + 1] < -2) arr[i * 3 + 1] += BOX + 2;
       }
       pos.needsUpdate = true;

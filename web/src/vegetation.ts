@@ -35,6 +35,10 @@ interface VegUniforms {
   uBacklit: { value: number };
   /** Camera world position — drives the canopy distance LOD. */
   uCamPos: { value: THREE.Vector3 };
+  /** Unit wind direction in world XZ — the way foliage leans. */
+  uWindDir: { value: THREE.Vector2 };
+  /** Gust-modulated wind strength (~0 … 1.4). */
+  uWindStrength: { value: number };
 }
 
 /**
@@ -57,6 +61,8 @@ export interface VegetationResult {
    * @param strength 0..1 (typically dayFactor) — fades the glow out at night
    */
   setSun(dirView: THREE.Vector3, color: THREE.Color, strength: number): void;
+  /** Feed the shared wind state — foliage leans + gusts with it. */
+  setWind(dir: THREE.Vector2, strength: number): void;
   /** Repaint foliage/grass for the season (instant — colors + a uniform). */
   setSeason(s: SeasonAppearance): void;
 }
@@ -85,11 +91,13 @@ function addVegShader(
     shader.uniforms.uSunDirView = uniforms.uSunDirView;
     shader.uniforms.uSunColor = uniforms.uSunColor;
     shader.uniforms.uBacklit = uniforms.uBacklit;
+    shader.uniforms.uWindDir = uniforms.uWindDir;
+    shader.uniforms.uWindStrength = uniforms.uWindStrength;
     if (lod) shader.uniforms.uCamPos = uniforms.uCamPos;
     shader.vertexShader = shader.vertexShader
       .replace(
         "#include <common>",
-        `#include <common>\nuniform float uTime;${snowOnTop ? "\nvarying float vSnowUp;" : ""}${lod ? "\nattribute float aDetail;\nuniform vec3 uCamPos;" : ""}`,
+        `#include <common>\nuniform float uTime;\nuniform vec2 uWindDir;\nuniform float uWindStrength;${snowOnTop ? "\nvarying float vSnowUp;" : ""}${lod ? "\nattribute float aDetail;\nuniform vec3 uCamPos;" : ""}`,
       )
       .replace(
         "#include <begin_vertex>",
@@ -100,9 +108,16 @@ function addVegShader(
           vec4 ipos = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
           float phase = ipos.x * 0.35 + ipos.z * 0.45;
           float strength = smoothstep(0.0, ${heightRef.toFixed(2)}, transformed.y);
-          float sway = sin(uTime * 1.6 + phase) + 0.5 * sin(uTime * 3.7 + phase * 1.3);
-          transformed.x += sway * ${amplitude.toFixed(3)} * strength;
-          transformed.z += cos(uTime * 1.3 + phase) * ${(amplitude * 0.7).toFixed(3)} * strength;
+          // Lean DOWNWIND with a gusty oscillation, plus a little perpendicular
+          // flutter — all scaled by the shared wind strength so calm air barely
+          // moves and gusts visibly bend the canopy.
+          float osc = sin(uTime * 1.6 + phase) + 0.5 * sin(uTime * 3.7 + phase * 1.3);
+          float amt = ${amplitude.toFixed(3)} * strength * uWindStrength;
+          float along = (0.7 + 0.5 * osc) * amt;
+          float side = cos(uTime * 1.3 + phase) * amt * 0.3;
+          vec2 perp = vec2(-uWindDir.y, uWindDir.x);
+          transformed.x += uWindDir.x * along + perp.x * side;
+          transformed.z += uWindDir.y * along + perp.y * side;
         }${lod ? `
         {
           // Distance LOD: collapse inner canopy cards to a point (degenerate,
@@ -305,6 +320,8 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   const uniforms: VegUniforms = {
     uTime: { value: 0 },
     uSnow: { value: 0 },
+    uWindDir: { value: new THREE.Vector2(1, 0) },
+    uWindStrength: { value: 0.4 },
     uSunDirView: { value: new THREE.Vector3(0, -1, 0) },
     uSunColor: { value: new THREE.Color(1, 1, 1) },
     uBacklit: { value: 0 },
@@ -594,6 +611,10 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
       uniforms.uSunDirView.value.copy(dirView);
       uniforms.uSunColor.value.copy(color);
       uniforms.uBacklit.value = strength * 0.7;
+    },
+    setWind(dir: THREE.Vector2, strength: number) {
+      uniforms.uWindDir.value.copy(dir);
+      uniforms.uWindStrength.value = strength;
     },
     setSeason(s: SeasonAppearance) {
       uniforms.uSnow.value = s.snow;

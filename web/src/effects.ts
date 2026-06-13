@@ -24,35 +24,90 @@ import {
 import { N8AOPostPass } from "n8ao";
 
 /**
- * Time-of-day color grade: a warm/cool channel tint plus a gentle saturation
- * lift, applied before tone mapping. `warmth` 0 = cool (night), 0.5 = neutral,
- * 1 = warm (golden hour).
+ * Look presets — the panel-selectable grade. The warm-light / blue-shadow
+ * SPLIT is produced by the lighting (sky.ts: warm sun + saturated blue
+ * sky-fill), NOT here; this pass only seasons it: split-toning that nudges
+ * shadows cooler and highlights warmer by luminance, a saturation lift, and a
+ * gentle contrast S-curve. Three presets from honest to postcard.
+ */
+export type LookMode = "physical" | "cinematic" | "saturated";
+
+interface LookPreset {
+  /** 1 = no change; >1 boosts chroma. */
+  saturation: number;
+  /** 1 = no change; >1 steepens the mid contrast. */
+  contrast: number;
+  /** 0 = off; how hard shadows pull blue / highlights pull gold. */
+  split: number;
+}
+
+const LOOKS: Record<LookMode, LookPreset> = {
+  // Honest: trust the lighting, barely touch it.
+  physical: { saturation: 1.06, contrast: 1.0, split: 0.05 },
+  // Film: teal-and-orange split + a touch of contrast.
+  cinematic: { saturation: 1.12, contrast: 1.06, split: 0.2 },
+  // Velvia postcard: punchy chroma + contrast, strong but balanced split.
+  saturated: { saturation: 1.32, contrast: 1.11, split: 0.16 },
+};
+
+/**
+ * Runs in HDR-linear, before ACES tone mapping. Split-tone targets are fixed;
+ * `uSplit` scales how far we travel toward them. Contrast pivots around middle
+ * grey (~0.18 linear) and clamps so it never produces negative radiance.
  */
 const COLOR_GRADE_FRAG = `
-uniform float uWarmth;
+uniform float uSaturation;
+uniform float uContrast;
+uniform float uSplit;
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+const vec3 SHADOW_TINT = vec3(0.84, 0.95, 1.18); // cool blue
+const vec3 HIGH_TINT   = vec3(1.14, 1.02, 0.82); // warm gold
 void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor) {
   vec3 c = inputColor.rgb;
-  vec3 warm = vec3(1.06, 1.00, 0.92);
-  vec3 cool = vec3(0.94, 0.99, 1.08);
-  c *= mix(cool, warm, uWarmth);
-  float l = dot(c, vec3(0.299, 0.587, 0.114));
-  c = mix(vec3(l), c, 1.08); // mild saturation boost
+
+  // Split-tone: lerp shadow->highlight tint by luminance, apply scaled.
+  float l = dot(c, LUMA);
+  vec3 tint = mix(SHADOW_TINT, HIGH_TINT, smoothstep(0.0, 0.6, l));
+  c *= mix(vec3(1.0), tint, uSplit);
+
+  // Saturation around luminance.
+  float g = dot(c, LUMA);
+  c = mix(vec3(g), c, uSaturation);
+
+  // Gentle contrast S-curve about middle grey.
+  c = max(vec3(0.0), (c - 0.18) * uContrast + 0.18);
+
   outputColor = vec4(c, inputColor.a);
 }`;
 
 class ColorGradeEffect extends Effect {
   constructor() {
-    super("ColorGrade", COLOR_GRADE_FRAG, { uniforms: new Map([["uWarmth", new THREE.Uniform(0.5)]]) });
+    super("ColorGrade", COLOR_GRADE_FRAG, {
+      uniforms: new Map<string, THREE.Uniform>([
+        ["uSaturation", new THREE.Uniform(LOOKS.physical.saturation)],
+        ["uContrast", new THREE.Uniform(LOOKS.physical.contrast)],
+        ["uSplit", new THREE.Uniform(LOOKS.physical.split)],
+      ]),
+    });
   }
-  set warmth(v: number) {
-    (this.uniforms.get("uWarmth") as THREE.Uniform).value = v;
+  setLook(mode: LookMode): void {
+    const p = LOOKS[mode];
+    (this.uniforms.get("uSaturation") as THREE.Uniform).value = p.saturation;
+    (this.uniforms.get("uContrast") as THREE.Uniform).value = p.contrast;
+    (this.uniforms.get("uSplit") as THREE.Uniform).value = p.split;
   }
 }
 
 export interface Composer {
   composer: EffectComposer;
-  /** Per-frame color-grade warmth (0 cool … 1 warm). */
-  setGrade(warmth: number): void;
+  /** Select the color-grade look preset. */
+  setLook(mode: LookMode): void;
+  /** Toggle screen-space ambient occlusion (the heaviest pass). */
+  setAO(enabled: boolean): void;
+  /** Bloom strength, 0 = off. */
+  setBloom(intensity: number): void;
+  /** Toggle the volumetric god-ray shafts. */
+  setGodRays(enabled: boolean): void;
 }
 
 export function createComposer(
@@ -100,8 +155,19 @@ export function createComposer(
 
   return {
     composer,
-    setGrade(warmth: number) {
-      colorGrade.warmth = warmth;
+    setLook(mode: LookMode) {
+      colorGrade.setLook(mode);
+    },
+    setAO(enabled: boolean) {
+      n8ao.enabled = enabled;
+    },
+    setBloom(intensity: number) {
+      bloom.intensity = intensity;
+    },
+    setGodRays(enabled: boolean) {
+      // Effects can't be removed from a live EffectPass; fading the blend
+      // opacity to 0 disables the shafts without a shader recompile.
+      godRays.blendMode.opacity.value = enabled ? 1 : 0;
     },
   };
 }

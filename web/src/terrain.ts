@@ -191,15 +191,29 @@ export class Terrain {
     const colors = new Float32Array(cols * rows * 3);
     const uvs = new Float32Array(cols * rows * 2);
     // Per-vertex landuse id for the ground shader: 0 default, 1 forest,
-    // 2 farmland, 3 grass — derived from the same point-in-polygon test that
-    // already tints the vertex (so no extractor splat channel is needed).
+    // 2 farmland, 3 grass(meadow), 4 lawn, 5 scrub, 6 orchard, 7 vineyard —
+    // derived from the same point-in-polygon test that already tints the vertex
+    // (so no extractor splat channel is needed). Only ids 1/2/4 get a special
+    // shader effect (forest floor / furrows / mown stripes); the rest tint only.
     const landuse = new Float32Array(cols * rows);
 
-    // Landuse tint zones: forest floor darker, farmland brown-ish, grass fresh.
+    // Split grass into wild meadow vs mown lawn (park/village_green) so lawns
+    // can get short striped turf and meadows stay tall + flowery.
+    const grassKinds = world.grassKinds ?? [];
+    const meadowPolys = world.grass.filter((_, i) => grassKinds[i] !== "lawn");
+    const lawnPolys = world.grass.filter((_, i) => grassKinds[i] === "lawn");
+
+    // Landuse tint zones (order fixes the id = index+1). Forest floor darker,
+    // farmland brown-ish, meadow fresh, lawn greener, scrub dry-olive, orchard
+    // grassy, vineyard tilled.
     const tintZones: { polys: Vec2[][]; color: THREE.Color; bounds: ReturnType<typeof polygonBounds>[] }[] = [
       { polys: world.forests, color: new THREE.Color(0.55, 0.62, 0.5), bounds: world.forests.map(polygonBounds) },
       { polys: world.farmland, color: new THREE.Color(1.12, 0.98, 0.72), bounds: world.farmland.map(polygonBounds) },
-      { polys: world.grass, color: new THREE.Color(1.05, 1.12, 0.92), bounds: world.grass.map(polygonBounds) },
+      { polys: meadowPolys, color: new THREE.Color(1.05, 1.12, 0.92), bounds: meadowPolys.map(polygonBounds) },
+      { polys: lawnPolys, color: new THREE.Color(0.92, 1.12, 0.82), bounds: lawnPolys.map(polygonBounds) },
+      { polys: world.scrub ?? [], color: new THREE.Color(1.04, 1.0, 0.78), bounds: (world.scrub ?? []).map(polygonBounds) },
+      { polys: world.orchards ?? [], color: new THREE.Color(1.0, 1.1, 0.84), bounds: (world.orchards ?? []).map(polygonBounds) },
+      { polys: world.vineyards ?? [], color: new THREE.Color(1.1, 1.0, 0.76), bounds: (world.vineyards ?? []).map(polygonBounds) },
     ];
 
     const rng = makeRng(42);
@@ -228,7 +242,7 @@ export class Terrain {
             if (x < b.minX || x > b.maxX || z < b.minZ || z > b.maxZ) continue;
             if (pointInPolygon(x, z, zone.polys[p])) {
               tmp.copy(zone.color);
-              lu = zi + 1; // 1 forest, 2 farmland, 3 grass
+              lu = zi + 1; // 1 forest, 2 farmland, 3 meadow, 4 lawn, 5 scrub, 6 orchard, 7 vineyard
               break;
             }
           }
@@ -346,6 +360,12 @@ export class Terrain {
             // Forest floor: darker, browner, littered (noise breakup).
             vec3 floorTint = vec3(0.78, 0.72, 0.6) * (0.85 + 0.3 * csNoise(vCloudXZ * 0.6));
             diffuseColor.rgb *= mix(vec3(1.0), floorTint, forestMask);
+            // Mown lawn (id 4): faint alternating ~1.4 m stripes, like a cut
+            // sports/park turf. Direction crosses the furrow axis so the two
+            // never alias into one pattern at a meadow/farm seam.
+            float lawnMask = 1.0 - smoothstep(0.4, 1.2, abs(vLanduse - 4.0));
+            float stripe = sin(dot(vCloudXZ, vec2(0.28, 0.96)) * 4.5);
+            diffuseColor.rgb *= 1.0 + stripe * 0.06 * lawnMask;
           }
           // Snow is a cool near-white; mixing (not adding) keeps it from blowing out.
           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.90, 0.93, 0.97), uSnow);

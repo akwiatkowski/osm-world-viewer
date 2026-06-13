@@ -410,6 +410,61 @@ function grassGeometry(): THREE.BufferGeometry {
   return merged;
 }
 
+/**
+ * Walk a regular grid over a polygon, aligned to its LONGEST edge (so orchard
+ * rows / vineyard rows run along the plot the way they're actually planted),
+ * calling `fn` for every grid point that falls inside the polygon. `rowIndex`
+ * counts the across-rows so callers can place per-row structure (trellis posts).
+ */
+function orientedGrid(
+  poly: Vec2[],
+  alongStep: number,
+  acrossStep: number,
+  fn: (x: number, z: number, rowIndex: number, u: number) => void,
+): void {
+  if (poly.length < 3) return;
+  // Longest edge → the "along" axis; its perpendicular is the "across" axis.
+  let bestLen = -1;
+  let ax = 1;
+  let az = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const [x1, z1] = poly[i];
+    const [x2, z2] = poly[(i + 1) % poly.length];
+    const dx = x2 - x1;
+    const dz = z2 - z1;
+    const l2 = dx * dx + dz * dz;
+    if (l2 > bestLen) {
+      bestLen = l2;
+      const len = Math.sqrt(l2) || 1;
+      ax = dx / len;
+      az = dz / len;
+    }
+  }
+  const px = -az; // across axis (unit, perpendicular)
+  const pz = ax;
+  let minU = Infinity;
+  let maxU = -Infinity;
+  let minV = Infinity;
+  let maxV = -Infinity;
+  for (const [x, z] of poly) {
+    const u = x * ax + z * az;
+    const v = x * px + z * pz;
+    if (u < minU) minU = u;
+    if (u > maxU) maxU = u;
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+  }
+  let rowIndex = 0;
+  for (let v = minV; v <= maxV; v += acrossStep) {
+    for (let u = minU; u <= maxU; u += alongStep) {
+      const x = ax * u + px * v;
+      const z = az * u + pz * v;
+      if (pointInPolygon(x, z, poly)) fn(x, z, rowIndex, u);
+    }
+    rowIndex++;
+  }
+}
+
 export function buildVegetation(world: WorldData, heightAt: (x: number, z: number) => number): VegetationResult {
   const rng = makeRng(7331);
   const group = new THREE.Group();
@@ -474,7 +529,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   const treeRowKind = (): TreeKind => (rng() < 0.3 ? "conifer" : rng() < 0.78 ? "decid" : "birch");
   const fieldKind = (): TreeKind => (rng() < 0.65 ? "decid" : "birch");
 
-  let treeSpots: { x: number; z: number; kind: TreeKind }[] = [];
+  let treeSpots: { x: number; z: number; kind: TreeKind; orchard?: boolean }[] = [];
   for (const forest of world.forests) {
     for (const [x, z] of scatterInPolygon(forest, FOREST_SPACING, rng, plantable)) {
       treeSpots.push({ x, z, kind: forestKind() });
@@ -515,6 +570,14 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
       // Mostly one species per copse, with the odd intruder.
       if (plantable(x, z)) treeSpots.push({ x, z, kind: rng() < 0.75 ? groupKind : fieldKind() });
     }
+  }
+  // Orchards (sady): fruit trees on a regular grid aligned to the plot's long
+  // edge — uniform broadleaf, flagged so they all blossom (spring) + fruit
+  // (autumn). The grid is what reads as an orchard vs a random scatter.
+  for (const orchard of world.orchards ?? []) {
+    orientedGrid(orchard, 4.5, 4.5, (x, z) => {
+      if (plantable(x, z)) treeSpots.push({ x, z, kind: "decid", orchard: true });
+    });
   }
   if (treeSpots.length > MAX_TREES) treeSpots = treeSpots.slice(0, MAX_TREES);
 
@@ -664,11 +727,113 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   });
   placeTrees("birch", birch, leafMat, birchBarkMat, 6.5, true);
 
+  // --- Scrub (natural=scrub): low bushes among sparse grass -------------------
+  // A shrub primitive (a small leafy ellipsoid sitting on the ground) scattered
+  // through scrub polygons. Reuses the leaf-card foliage; its own flat seasonal
+  // colour (no per-tree autumn attr), snow-dusted on top in winter — evergreen-
+  // ish bushes stay put, they don't go fully bare like the deciduous trees.
+  const MAX_SHRUBS = 9000;
+  const shrubSpots: Vec2[] = [];
+  for (const poly of world.scrub ?? []) {
+    for (const [x, z] of scatterInPolygon(poly, 2.8, rng, plantable)) {
+      if (shrubSpots.length >= MAX_SHRUBS) break;
+      shrubSpots.push([x, z]);
+    }
+  }
+  const shrubMat = new THREE.MeshStandardMaterial({
+    map: foliageMap,
+    alphaTest: 0.45,
+    side: THREE.DoubleSide,
+    color: 0x5c7a38,
+    roughness: 0.95,
+  });
+  addVegShader(shrubMat, uniforms, 0.06, 1.0, true, true, false); // sway + snow on top
+  let shrubMesh: THREE.InstancedMesh | null = null;
+  if (shrubSpots.length > 0) {
+    const shrubGeo = leafyCanopyGeometry(rng, 0.9, 0.55, 10, 0.7, 0.0);
+    shrubMesh = new THREE.InstancedMesh(shrubGeo, shrubMat, shrubSpots.length);
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const yAxis = new THREE.Vector3(0, 1, 0);
+    const v = new THREE.Vector3();
+    const s = new THREE.Vector3();
+    const c = new THREE.Color();
+    shrubSpots.forEach(([x, z], i) => {
+      const scale = 0.7 + rng() * 0.7;
+      q.setFromAxisAngle(yAxis, rng() * Math.PI * 2);
+      m.compose(v.set(x, heightAt(x, z) - 0.05, z), q, s.set(scale, scale * (0.8 + rng() * 0.4), scale));
+      shrubMesh!.setMatrixAt(i, m);
+      const b = 0.82 + rng() * 0.18;
+      c.setRGB(b * (1 + 0.06 * (rng() - 0.5)), b, b * (1 - 0.06 * (rng() - 0.5)));
+      shrubMesh!.setColorAt(i, c);
+    });
+    shrubMesh.castShadow = true;
+    shrubMesh.receiveShadow = true;
+    shrubMesh.customDepthMaterial = leafDepthMat;
+    group.add(shrubMesh);
+  }
+
+  // --- Vineyards (landuse=vineyard): low vine rows on trellis posts -----------
+  // Rare in PL (south), so usually empty — built per spec. Rows run along the
+  // plot's long edge: a low leafy vine strip every ~1 m, a wooden trellis post
+  // every ~5 m. Vine foliage goes bare in winter (canes), posts stay.
+  const vineSpots: Vec2[] = [];
+  const postSpots: Vec2[] = [];
+  for (const poly of world.vineyards ?? []) {
+    orientedGrid(poly, 1.0, 2.0, (x, z) => {
+      if (plantable(x, z)) vineSpots.push([x, z]);
+    });
+    orientedGrid(poly, 5.0, 2.0, (x, z) => {
+      if (plantable(x, z)) postSpots.push([x, z]);
+    });
+  }
+  const vineMat = new THREE.MeshStandardMaterial({
+    map: foliageMap,
+    alphaTest: 0.45,
+    side: THREE.DoubleSide,
+    color: 0x4f6f2c,
+    roughness: 0.95,
+  });
+  addVegShader(vineMat, uniforms, 0.05, 1.2, false, true, false);
+  let vineMesh: THREE.InstancedMesh | null = null;
+  if (vineSpots.length > 0) {
+    const vineGeo = leafyCanopyGeometry(rng, 0.32, 0.55, 5, 0.5, 0.35); // thin, ~1.4 m tall row segment
+    vineMesh = new THREE.InstancedMesh(vineGeo, vineMat, vineSpots.length);
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const yAxis = new THREE.Vector3(0, 1, 0);
+    const v = new THREE.Vector3();
+    const s = new THREE.Vector3();
+    vineSpots.forEach(([x, z], i) => {
+      q.setFromAxisAngle(yAxis, rng() * Math.PI * 2);
+      m.compose(v.set(x, heightAt(x, z) - 0.05, z), q, s.set(1, 0.9 + rng() * 0.3, 1));
+      vineMesh!.setMatrixAt(i, m);
+    });
+    vineMesh.castShadow = true;
+    vineMesh.customDepthMaterial = leafDepthMat;
+    group.add(vineMesh);
+  }
+  if (postSpots.length > 0) {
+    const postGeo = new THREE.CylinderGeometry(0.04, 0.05, 1.5, 5);
+    postGeo.translate(0, 0.75, 0);
+    const postMesh = new THREE.InstancedMesh(postGeo, barkMat, postSpots.length);
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const v = new THREE.Vector3();
+    const s = new THREE.Vector3(1, 1, 1);
+    postSpots.forEach(([x, z], i) => {
+      m.compose(v.set(x, heightAt(x, z) - 0.05, z), q, s);
+      postMesh.setMatrixAt(i, m);
+    });
+    postMesh.castShadow = true;
+    group.add(postMesh);
+  }
+
   // --- Spring blossom: pink/white crowns on a fraction of broadleaf trees -----
   // A sparse blossom card cluster overlaid on the canopy of ~35% of
   // deciduous/birch trees; visible only in spring (toggled in setSeason like
   // the wildflowers). Sways on the shared wind.
-  const blossomSpots = treeSpots.filter((t) => t.kind !== "conifer" && rng() < 0.35);
+  const blossomSpots = treeSpots.filter((t) => t.kind !== "conifer" && (t.orchard || rng() < 0.35));
   let blossomMesh: THREE.InstancedMesh | null = null;
   if (blossomSpots.length > 0) {
     const blossomGeo = leafyCanopyGeometry(rng, 1.7, 1.3, 7, 1.1, 2.2);
@@ -712,7 +877,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   const MAX_FRUIT = 16000;
   const fruitInstances: { x: number; y: number; z: number; color: number; r: number }[] = [];
   for (const t of treeSpots) {
-    if (t.kind === "conifer" || rng() >= 0.3) continue;
+    if (t.kind === "conifer" || (!t.orchard && rng() >= 0.3)) continue;
     const treeY = heightAt(t.x, t.z) - 0.1;
     const scale = 0.8 + rng() * 0.6; // own scale draw, like blossom
     const crownCY = treeY + 3.0 * scale; // roughly mid-crown
@@ -819,8 +984,22 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     }
     return false;
   };
+  // Mown lawns (park/village_green) → short tufts, no wildflowers. Meadow and
+  // generic open ground keep the taller flowery grass.
+  const grassKinds = world.grassKinds ?? [];
+  const lawnPolys = world.grass.filter((_, i) => grassKinds[i] === "lawn");
+  const lawnBounds = lawnPolys.map(polygonBounds);
+  const inLawn = (x: number, z: number): boolean => {
+    for (let i = 0; i < lawnPolys.length; i++) {
+      const lb = lawnBounds[i];
+      if (x < lb.minX || x > lb.maxX || z < lb.minZ || z > lb.maxZ) continue;
+      if (pointInPolygon(x, z, lawnPolys[i])) return true;
+    }
+    return false;
+  };
 
   const tufts: Vec2[] = [];
+  const tuftLawn: boolean[] = []; // index-aligned: short mown turf vs tall grass
   // Wildflowers share the grass sweep: scattered in open meadow only.
   const flowerSpots: { x: number; z: number; color: number }[] = [];
   const spacing = 2.4;
@@ -832,9 +1011,12 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
       if (onRoad(x, z) || inBuilding(x, z) || inWater(x, z)) continue;
       const inF = inForest(x, z);
       if (inF && rng() < 0.7) continue; // sparse in forest shade
+      const lawn = !inF && inLawn(x, z);
       tufts.push([x, z]);
-      // A few percent of open-meadow spots also get a wildflower.
-      if (!inF && rng() < 0.06 && flowerSpots.length < MAX_FLOWERS) {
+      tuftLawn.push(lawn);
+      // A few percent of open-meadow spots also get a wildflower — never on a
+      // mown lawn.
+      if (!inF && !lawn && rng() < 0.06 && flowerSpots.length < MAX_FLOWERS) {
         flowerSpots.push({ x, z, color: FLOWER_COLORS[(rng() * FLOWER_COLORS.length) | 0] });
       }
     }
@@ -851,8 +1033,10 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     const c = new THREE.Color();
     tufts.forEach(([x, z], i) => {
       q.setFromAxisAngle(yAxis, rng() * Math.PI);
-      const w = 0.3 + rng() * 0.25;
-      const h = 0.28 + rng() * 0.3;
+      // Mown lawn: shorter, slightly narrower blades; meadow/other: tall.
+      const lawn = tuftLawn[i];
+      const w = (lawn ? 0.26 : 0.3) + rng() * 0.22;
+      const h = lawn ? 0.1 + rng() * 0.1 : 0.28 + rng() * 0.3;
       m.compose(v.set(x, heightAt(x, z) - 0.02, z), q, s.set(w, h, w));
       grassMesh!.setMatrixAt(i, m);
       // Near-white jitter multiplied over grassMat.color (the season hue).
@@ -1108,6 +1292,15 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
       if (weedMesh) {
         weedMesh.visible = s.name !== "winter";
         weedMat.color.setHex(s.name === "autumn" ? 0x8a6f33 : 0x5d7a36);
+      }
+      // Scrub bushes: green → brown autumn → dull olive winter (snow on top).
+      if (shrubMesh) {
+        shrubMat.color.setHex(s.name === "autumn" ? 0x9c6a2a : s.name === "winter" ? 0x6f7a55 : 0x5c7a38);
+      }
+      // Vine foliage: green → russet autumn → bare canes in winter (posts stay).
+      if (vineMesh) {
+        vineMesh.visible = s.name !== "winter";
+        vineMat.color.setHex(s.name === "autumn" ? 0xb06a25 : 0x4f6f2c);
       }
       // Wildflowers only bloom in spring and summer.
       if (flowerMesh) flowerMesh.visible = s.name === "spring" || s.name === "summer";

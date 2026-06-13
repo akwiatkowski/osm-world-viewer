@@ -11,7 +11,10 @@ function makeCanvas(size: number): [HTMLCanvasElement, CanvasRenderingContext2D]
   const canvas = document.createElement("canvas");
   canvas.width = size;
   canvas.height = size;
-  const ctx = canvas.getContext("2d")!;
+  // willReadFrequently: these canvases are drawn once then read back via
+  // getImageData (height->normal conversion) — the hint silences the browser
+  // perf warning and picks a CPU-readable backing.
+  const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
   return [canvas, ctx];
 }
 

@@ -6,9 +6,13 @@
 
 import RAPIER from "@dimforge/rapier3d-compat";
 import * as THREE from "three";
+// WebGPU migration (ADR-12): the renderer is the one symbol the regular `three`
+// types lack (they're WebGL-build types). Import it explicitly from the WebGPU
+// entrypoint; the Vite alias makes the rest of `three` resolve to the same build.
+import { WebGPURenderer } from "three/webgpu";
 import { buildBackdrop } from "./backdrop";
 import { buildBuildings } from "./buildings";
-import { createComposer, type LookMode } from "./effects";
+import type { LookMode } from "./effects";
 import { buildFences } from "./fences";
 import { buildLabels } from "./labels";
 import { buildLamps } from "./lamps";
@@ -51,13 +55,20 @@ async function init(): Promise<void> {
     RAPIER.init(),
   ]);
 
-  const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
+  // WebGPU migration (ADR-12): WebGPURenderer is now the ONLY renderer. The Vite
+  // alias ^three$ -> three/webgpu makes every `import * as THREE from "three"`
+  // resolve to the WebGPU build at runtime (a single instance — so node lights
+  // and materials share class identity with the renderer).
+  const renderer = new WebGPURenderer({ antialias: true, powerPreference: "high-performance" });
+  await renderer.init(); // WebGPU device handshake — must complete before first render.
   // Cap DPR at 2: retina at full 2x+ DPR with AO is the main MacBook killer.
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   renderer.setSize(window.innerWidth, window.innerHeight);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-  renderer.toneMapping = THREE.NoToneMapping; // ACES happens in the composer
+  // ACES tone mapping runs on the renderer. The pmndrs composer that used to do
+  // this is gone; the node post chain that replaces it lands in a later phase.
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
   document.body.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
@@ -100,7 +111,10 @@ async function init(): Promise<void> {
   const labels = buildLabels(world, (x, z) => terrain.heightAt(x, z));
   scene.add(labels.group);
 
-  const dayNight = new DayNight(scene, renderer, world.lat);
+  // DayNight only touches renderer.toneMappingExposure now (its GLSL Sky + PMREM
+  // IBL were removed in Phase 0), so the cast to the WebGLRenderer-typed param is
+  // safe — WebGPURenderer has toneMappingExposure.
+  const dayNight = new DayNight(scene, renderer as unknown as THREE.WebGLRenderer, world.lat);
   // High enough to cross bloom's 1.0 luminance threshold at night exposure.
   dayNight.addNightEmissive(buildings.litGlass, 3.5);
   // Warm light pools on the ground under lit windows — the "inverted shadows".
@@ -150,7 +164,15 @@ async function init(): Promise<void> {
   if (params.has("pitch")) player.pitch = parseFloat(params.get("pitch")!);
 
   // --- Post + HUD ---------------------------------------------------------------
-  const { composer, setLook, setAO, setBloom, setGodRays } = createComposer(renderer, scene, camera, dayNight.sunMesh);
+  // The pmndrs/postprocessing composer (AO + bloom + god rays + grade + ACES) is
+  // WebGL/EffectComposer-only and has been removed. The node post chain that
+  // replaces it lands in Phase 3 (ADR-12); until then the scene renders directly
+  // and the look/quality hooks are no-ops (the panel still toggles them, no-op).
+  const noop = (): void => {};
+  const setLook: (m: LookMode) => void = noop;
+  const setAO: (b: boolean) => void = noop;
+  const setBloom: (v: number) => void = noop;
+  const setGodRays: (b: boolean) => void = noop;
   const hud = new Hud();
 
   // --- Time of day state ----------------------------------------------------------
@@ -216,16 +238,32 @@ async function init(): Promise<void> {
       case "Digit2": hours = 12; break;
       case "Digit3": hours = 18.5; break;
       case "Digit4": hours = 0; break;
+      default: return; // unhandled key (movement etc.) — don't log
     }
+    // Hotkey debug trace (WebGPU migration): correlate keypresses with any freeze
+    // or visual glitch Olek reports. Logs the resulting state after the action.
+    console.log(
+      `[hotkey] ${e.code} → hours=${hours.toFixed(1)} season=${seasonName} ` +
+        `weather=${weather.kind} look=${LOOK_MODES[lookIdx]} paused=${timePaused} ` +
+        `speed=${timeSpeed} labels=${labels.isVisible()}`,
+    );
   });
+
+  // WebGPU resource mutations (renderer resize, shadow-map realloc) MUST NOT run
+  // mid-frame: destroying a texture/target while an unawaited renderAsync from the
+  // previous frame still references it crashes the device ("Destroyed texture used
+  // in a submit" -> freeze). Queue them here; the loop drains them only when no
+  // frame is in flight. `frameInFlight` also serializes rendering so frames never
+  // overlap. (WebGL tolerated mid-frame disposal; WebGPU does not.)
+  const pendingGpuOps: Array<() => void> = [];
+  let frameInFlight = false;
 
   const resize = (): void => {
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
     renderer.setSize(window.innerWidth, window.innerHeight);
-    composer.setSize(window.innerWidth, window.innerHeight);
   };
-  window.addEventListener("resize", resize);
+  window.addEventListener("resize", () => pendingGpuOps.push(resize));
 
   // --- Control panel (Tab) ----------------------------------------------------------
   // Quality knobs the panel drives. Adaptive degrade flips these on a sustained
@@ -261,13 +299,14 @@ async function init(): Promise<void> {
     setWindDirDeg: (deg) => wind.setDirection(THREE.MathUtils.degToRad(deg)),
     setWindBase: (v) => wind.setBase(v),
     setFogScale: (v) => { dayNight.fogScale = v; },
-    setDpr: (v) => { renderer.setPixelRatio(v); resize(); },
+    // DPR + shadow-map size reallocate GPU resources — defer to a frame-safe point.
+    setDpr: (v) => pendingGpuOps.push(() => { renderer.setPixelRatio(v); resize(); }),
     setAO: (b) => setAO(b),
     setBloom: (v) => setBloom(v),
     setGodRays: (b) => setGodRays(b),
     setMist: (b) => { dayNight.mistEnabled = b; },
     setCloudShadows: (b) => { cloudShadows = b; },
-    setShadow: (size) => dayNight.setShadowMapSize(size),
+    setShadow: (size) => pendingGpuOps.push(() => dayNight.setShadowMapSize(size)),
     setAdaptive: (b) => { adaptive = b; },
     onOpenChange: (open) => {
       player.setInputEnabled(!open);
@@ -291,9 +330,9 @@ async function init(): Promise<void> {
   // active degrade, recovery restores the defaults below.)
   const initialDpr = renderer.getPixelRatio();
   const ladder: { down: () => void; up: () => void }[] = [
-    { down: () => { renderer.setPixelRatio(1); resize(); }, up: () => { renderer.setPixelRatio(initialDpr); resize(); } },
+    { down: () => pendingGpuOps.push(() => { renderer.setPixelRatio(1); resize(); }), up: () => pendingGpuOps.push(() => { renderer.setPixelRatio(initialDpr); resize(); }) },
     { down: () => setAO(false), up: () => setAO(true) },
-    { down: () => dayNight.setShadowMapSize(2048), up: () => dayNight.setShadowMapSize(4096) },
+    { down: () => pendingGpuOps.push(() => dayNight.setShadowMapSize(2048)), up: () => pendingGpuOps.push(() => dayNight.setShadowMapSize(4096)) },
     { down: () => setGodRays(false), up: () => setGodRays(true) },
     { down: () => setBloom(0), up: () => setBloom(0.55) },
   ];
@@ -308,6 +347,13 @@ async function init(): Promise<void> {
   const sunTravelView = new THREE.Vector3(); // sun→scene direction, view space
 
   renderer.setAnimationLoop(() => {
+    // Apply queued GPU-resource changes (DPR/resize/shadow realloc) only when no
+    // frame is in flight — a safe point where no submit references the resources.
+    if (!frameInFlight && pendingGpuOps.length > 0) {
+      for (const op of pendingGpuOps) op();
+      pendingGpuOps.length = 0;
+    }
+
     const now = performance.now();
     // Clamp huge gaps (tab switch) so physics doesn't spiral.
     const dt = Math.min(0.1, (now - last) / 1000);
@@ -385,7 +431,15 @@ async function init(): Promise<void> {
       }
     }
 
-    composer.render(dt);
+    // Serialize rendering: don't issue a new frame while the previous renderAsync
+    // is still in flight, so the queued resource mutations above never race a
+    // submit (and frames don't pile up when the GPU is slow).
+    if (!frameInFlight) {
+      frameInFlight = true;
+      renderer.renderAsync(scene, camera).finally(() => {
+        frameInFlight = false;
+      });
+    }
   });
 }
 

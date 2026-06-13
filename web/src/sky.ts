@@ -1,11 +1,18 @@
 /**
- * Day/night cycle: physical sky shader, sun + moon directional lights,
- * stars, scene environment (IBL) regenerated from the sky, exponential
- * fog, and tone-mapping exposure — all driven by one time-of-day value.
+ * Day/night cycle: sun + moon directional lights, hemisphere sky-fill, stars,
+ * drifting cloud/mist sheets, exponential fog, and tone-mapping exposure — all
+ * driven by one time-of-day value.
+ *
+ * ADR-12 Phase 1: the GLSL physical-sky dome (`Sky` addon) was replaced with a
+ * TSL node sky — a BackSide dome whose MeshBasicNodeMaterial computes a gradient
+ * (ground→horizon→zenith) plus a sun disc/halo, driven by uniform nodes the
+ * day/night cycle updates each frame. IBL (env reflections) is restored in a
+ * follow-up (Phase 1b); for now hemisphere fill + the node sky light the scene.
  */
 
 import * as THREE from "three";
-import { Sky } from "three/addons/objects/Sky.js";
+import { MeshBasicNodeMaterial } from "three/webgpu";
+import { Fn, uniform, positionLocal, mix, smoothstep } from "three/tsl";
 import { makeRng } from "./geometry";
 import { sunPosition, sunWorldDirection } from "./solar";
 import { cloudTexture, mistTexture } from "./textures";
@@ -60,9 +67,17 @@ export class DayNight {
   /** Dawn/dusk ground mist on/off (panel toggle; off keeps aerial shots clean). */
   mistEnabled = true;
 
-  private readonly sky: Sky;
-  private readonly skyScene: THREE.Scene;
-  private readonly pmrem: THREE.PMREMGenerator;
+  // --- Node sky (ADR-12 Phase 1) -------------------------------------------
+  // A BackSide dome following the player; its color is a TSL gradient + sun.
+  // update() drives these uniform nodes from the sun's position/elevation.
+  private readonly skyDome: THREE.Mesh;
+  private readonly uSunDir = uniform(new THREE.Vector3(0, 1, 0));
+  private readonly uZenith = uniform(new THREE.Color(0x2a4f8f));
+  private readonly uHorizon = uniform(new THREE.Color(0xaac4e0));
+  private readonly uGround = uniform(new THREE.Color(0x4a4a50));
+  private readonly uSunCol = uniform(new THREE.Color(0xfff4e0));
+  private readonly uSunInt = uniform(1);
+
   private readonly stars: THREE.Points;
   private readonly starsMat: THREE.PointsMaterial;
   private readonly clouds: THREE.Mesh;
@@ -71,9 +86,6 @@ export class DayNight {
   private readonly mist: THREE.Mesh;
   private readonly mistMat: THREE.MeshBasicMaterial;
   private readonly mistTex: THREE.Texture;
-  private envTarget: THREE.WebGLRenderTarget | null = null;
-  private lastEnvElevation = Infinity;
-  private lastEnvOvercast = Infinity;
   // Wind-driven cloud/mist drift accumulates here so changing wind direction
   // pans the sheets smoothly instead of snapping the texture offset.
   private readonly cloudOffset = new THREE.Vector2();
@@ -89,18 +101,36 @@ export class DayNight {
     /** Site latitude in degrees — solar geometry depends on it. */
     private readonly latitude: number,
   ) {
-    this.sky = new Sky();
-    this.sky.scale.setScalar(10000);
-    const u = this.sky.material.uniforms;
-    u.turbidity.value = 6;
-    u.rayleigh.value = 1.8;
-    u.mieCoefficient.value = 0.004;
-    u.mieDirectionalG.value = 0.85;
-    scene.add(this.sky);
-
-    // Separate single-mesh scene for PMREM so env capture skips the world.
-    this.skyScene = new THREE.Scene();
-    this.pmrem = new THREE.PMREMGenerator(renderer);
+    // --- Node sky dome (ADR-12 Phase 1) ----------------------------------
+    // A large BackSide sphere centred on the player. The dome only translates
+    // (no rotation/scale change), so the normalized local vertex position IS the
+    // world view direction — feed it straight into the gradient + sun maths.
+    const sky = Fn(() => {
+      const dir = positionLocal.normalize();
+      const h = dir.y; // -1 down .. +1 up
+      // Vertical gradient: ground haze below, horizon band, zenith above. The
+      // horizon->zenith blend runs almost to straight-up (edge 0.85) so the
+      // upper sky eases gradually instead of slamming to a dark zenith cap.
+      const above = mix(this.uHorizon, this.uZenith, smoothstep(0.0, 0.85, h));
+      const base = mix(this.uGround, above, smoothstep(-0.12, 0.04, h));
+      // Sun: a tight disc plus a broader halo, both fading at night via uSunInt.
+      const cosA = dir.dot(this.uSunDir).max(0.0);
+      const glow = cosA.pow(350.0).add(cosA.pow(9.0).mul(0.5));
+      return base.add(this.uSunCol.mul(this.uSunInt).mul(glow));
+    });
+    const skyMat = new MeshBasicNodeMaterial();
+    skyMat.colorNode = sky();
+    skyMat.side = THREE.BackSide;
+    skyMat.fog = false;
+    skyMat.depthWrite = false; // never occlude the world; world draws over it
+    // Radius MUST stay inside the camera far plane (5000) or the whole dome is
+    // frustum-clipped and the sky reads as the black cleared background. It still
+    // looks infinitely far because it draws first with no depth write, so all real
+    // geometry (terrain, backdrop, buildings) paints over it regardless of distance.
+    this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(4500, 32, 16), skyMat);
+    this.skyDome.frustumCulled = false;
+    this.skyDome.renderOrder = -2; // behind the cloud sheet (-1) and the world
+    scene.add(this.skyDome);
 
     this.sun = new THREE.DirectionalLight(0xfff3e0, 3);
     this.sun.castShadow = true;
@@ -273,20 +303,46 @@ export class DayNight {
     // blue sky dome.
     const blueHour = THREE.MathUtils.smoothstep(elevDeg, -8, -5) * (1 - THREE.MathUtils.smoothstep(elevDeg, -4.5, 0));
 
-    this.sky.material.uniforms.sunPosition.value.copy(sunDir);
-    this.sky.material.uniforms.turbidity.value = 6 + overcast * 14;
-    this.sky.material.uniforms.rayleigh.value = 1.8 - overcast * 1.2;
-    this.sky.position.copy(playerPos);
-
     // Sun light: elevation-driven color ramp (red horizon -> white noon).
     // Low sun is dimmer (long air path) but still strong enough to throw
     // the long shadows that make golden hour read.
     sunColorAt(elevDeg, this.sun.color);
+
+    // --- Node sky palette (ADR-12 Phase 1) -------------------------------
+    // Drive the dome gradient + sun from the sun state: day = blue zenith / pale
+    // horizon; low sun warms + reddens the horizon; night collapses to dark navy
+    // so the stars read; overcast greys + flattens it. Values are HDR (ACES tone-
+    // maps them) and hand-tunable — Olek's eyes are the judge.
+    const day = this.dayFactor;
+    const grey = overcast * 0.6;
+    // Zenith: a proper bright sky-blue by day (NOT near-navy — that read as a dark
+    // cap overhead), collapsing to dark navy at night so stars show.
+    this.uZenith.value.setRGB(
+      THREE.MathUtils.lerp(0.04 + 0.18 * day, 0.22 * day, grey),
+      THREE.MathUtils.lerp(0.05 + 0.36 * day, 0.24 * day, grey),
+      THREE.MathUtils.lerp(0.10 + 0.72 * day, 0.26 * day, grey),
+    );
+    // Horizon: pale blue by day; lowSun warms + reddens it; blue hour lifts blue.
+    this.uHorizon.value.setRGB(
+      (0.32 + 0.28 * day) * (1 + lowSun * 1.4),
+      (0.36 + 0.32 * day) * (1 + lowSun * 0.4),
+      (0.40 + 0.42 * day) * (1 - lowSun * 0.55) + 0.1 * blueHour,
+    );
+    this.uGround.value.setRGB(0.06 + 0.2 * day, 0.07 + 0.2 * day, 0.08 + 0.22 * day);
+    this.uSunCol.value.copy(this.sun.color);
+    this.uSunInt.value = day * (1 - overcast * 0.85); // disc/halo only when sun's up + clear
+    this.uSunDir.value.copy(sunDir);
+    this.skyDome.position.copy(playerPos);
     const airDim = 0.3 + 0.7 * THREE.MathUtils.smoothstep(elevDeg, 0, 30);
     this.sun.intensity = 3.4 * airDim * this.dayFactor * (1 - overcast * 0.75);
     this.sun.position.copy(playerPos).addScaledVector(sunDir, 250);
     this.sun.target.position.copy(playerPos);
-    this.sun.castShadow = this.dayFactor > 0.05 && overcast < 0.7;
+    // castShadow stays ON permanently (set once in the constructor). Toggling it
+    // per-frame made three alloc/destroy the 4096² shadow-map texture, and on
+    // WebGPU destroying it mid-submit crashes the device ("Destroyed texture used
+    // in a submit") — the freeze on time-of-day changes. The shadow vanishes at
+    // night anyway because sun.intensity ramps to 0 with dayFactor, so keeping the
+    // map allocated costs only an unused shadow pass when the sun is down.
 
     // Moon: opposite the sun, cool and dim.
     const moonDir = sunDir.clone().negate();
@@ -375,17 +431,8 @@ export class DayNight {
     this.sunMesh.visible = elevDeg > -1 && overcast < 0.6;
     (this.sunMesh.material as THREE.MeshBasicMaterial).color.copy(this.sun.color);
 
-    // Environment (IBL) from the sky — expensive, so only when the sun
-    // moved noticeably or the cloud cover changed (weather toggle).
-    if (Math.abs(elevDeg - this.lastEnvElevation) > 1.5 || Math.abs(overcast - this.lastEnvOvercast) > 0.2) {
-      this.lastEnvElevation = elevDeg;
-      this.lastEnvOvercast = overcast;
-      const skyClone = this.sky.clone();
-      this.skyScene.clear();
-      this.skyScene.add(skyClone);
-      this.envTarget?.dispose();
-      this.envTarget = this.pmrem.fromScene(this.skyScene, 0.04);
-      this.scene.environment = this.envTarget.texture;
-    }
+    // Environment (IBL) is rebuilt as a node environment in Phase 1 (ADR-12);
+    // the PMREM-from-sky capture that lived here is removed. environmentIntensity
+    // is still set above so the node IBL slots straight back in.
   }
 }

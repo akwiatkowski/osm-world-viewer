@@ -143,3 +143,40 @@
   M4 Pro perf is Olek's to confirm. Back-off knob documented in vegetation.ts
   (lower MAX_GRASS or widen spacing). Camera far (5000) and FogExp2 (0.0015)
   already handle the larger view — fog hides the far tile edge.
+
+## ADR-12: all-in migration to WebGPURenderer + TSL node pipeline (2026-06-14)
+- **Context**: explored WebGPU via a `?webgpu=1` spike + a standalone probe
+  (`probe-webgpu.html`). The probe (single `three/webgpu` instance, lit +
+  shadowed + a TSL terrain-style material) rendered correctly at 60fps (vsync-
+  capped) on the M4 Pro with no errors — proving WebGPU and the TSL porting
+  pattern are viable here. The `?webgpu=1` in-app path is NOT viable: mixing
+  `three` (WebGL build) with `three/webgpu` creates two three instances, so the
+  WebGPU node light system rejects the WebGL-build light classes (no lighting)
+  and GLSL `ShaderMaterial` (Sky) is incompatible. Verified `three/webgpu` has
+  no `WebGLRenderer`, and `postprocessing`+`n8ao` are WebGL/EffectComposer-only.
+- **Decision**: migrate the whole app to a SINGLE `three/webgpu` instance with
+  `WebGPURenderer` and a TSL node pipeline. Mechanic: a Vite `resolve.alias`
+  (`^three$` → `three/webgpu`) gives one runtime instance WITHOUT rewriting the
+  22 `import * as THREE from "three"` files — `@types/three`'s WebGPU build
+  re-exports the same core `../src/*` type declarations, so core types are
+  identical to tsc; new symbols (WebGPURenderer, *NodeMaterial) come from
+  explicit `three/webgpu` imports and TSL from `three/tsl`. Rebuild the post
+  chain on nodes; port the 3 `onBeforeCompile` shaders (terrain/vegetation/
+  reeds) + replace the `Sky` addon with TSL; drop `postprocessing`+`n8ao`.
+- **Alternatives**: (a) Abandon, keep WebGL + pmndrs post chain, do the path
+  tracer on WebGL — lowest risk, recommended on pure cost/benefit, but rejected
+  because Olek wants the node pipeline + WebGPU-native PT + the learning value.
+  (b) Dual renderer — rejected: with no shared `WebGLRenderer` it means two
+  codebases; WebGPURenderer's own WebGL2-fallback backend covers the
+  "old hardware" case with one codebase anyway. (c) Per-file import rewrite —
+  rejected in favour of the lower-churn Vite alias.
+- **Consequences**: ACCEPTED LOSSES/RISKS — the pmndrs post chain is rebuilt on
+  nodes (bloom/AO have node equivalents; ACES built-in; SMAA→MSAA/TAA); GOD RAYS
+  have NO node equivalent → port-by-hand as a TSL post node or drop (decide in
+  the post phase). Sky + IBL need a node/TSL rewrite (PMREMGenerator is WebGL-
+  build-only). Visual-fidelity regressions are possible during the rewrite and
+  must be eyeballed (headless capture is broken; Olek verifies). UPSIDE: modern
+  node pipeline, WebGPU perf headroom, unlocks the WebGPU-native path tracer
+  (ADR/plan "near-raytraced" item), built-in WebGL2 fallback. Phased plan in
+  ~/projects/claude/plans/osm-explorer-2.md; executed on branch spike/webgpu,
+  merged to master when Phase 4 is green.

@@ -227,15 +227,21 @@ async function init(): Promise<void> {
       else canvas.requestPointerLock?.();
     },
   });
-  // Adaptive-degrade ladder: each step is tried once on a sustained stall.
-  let stallTime = 0;
-  const degradeLadder: (() => void)[] = [
-    () => { renderer.setPixelRatio(1); resize(); },
-    () => setAO(false),
-    () => dayNight.setShadowMapSize(2048),
-    () => setGodRays(false),
-    () => setBloom(0),
+  // Adaptive quality ladder. A sustained sub-5-fps stall steps DOWN one rung;
+  // a sustained comfortable framerate steps back UP, restoring the rung's
+  // setting. (Emergency floor — if the user tweaks these in the panel during an
+  // active degrade, recovery restores the defaults below.)
+  const initialDpr = renderer.getPixelRatio();
+  const ladder: { down: () => void; up: () => void }[] = [
+    { down: () => { renderer.setPixelRatio(1); resize(); }, up: () => { renderer.setPixelRatio(initialDpr); resize(); } },
+    { down: () => setAO(false), up: () => setAO(true) },
+    { down: () => dayNight.setShadowMapSize(2048), up: () => dayNight.setShadowMapSize(4096) },
+    { down: () => setGodRays(false), up: () => setGodRays(true) },
+    { down: () => setBloom(0), up: () => setBloom(0.55) },
   ];
+  let qualityLevel = 0; // 0 = full quality; higher = more rungs dropped
+  let stallTime = 0;
+  let recoverTime = 0;
 
   // --- Loop -------------------------------------------------------------------------
   let accumulator = 0;
@@ -294,16 +300,29 @@ async function init(): Promise<void> {
       windBase: wind.base,
     });
 
-    // Adaptive emergency degrade: a full second below 5 fps tries the next
-    // quality step down (only while enabled; never recovers upward yet).
-    if (adaptive && hud.lastFps > 0 && hud.lastFps < 5) {
-      stallTime += dt;
-      if (stallTime > 1 && degradeLadder.length) {
-        degradeLadder.shift()!();
+    // Adaptive quality: drop a rung after 1 s below 5 fps; restore a rung after
+    // 4 s comfortably above 50 fps.
+    if (adaptive && hud.lastFps > 0) {
+      if (hud.lastFps < 5 && qualityLevel < ladder.length) {
+        recoverTime = 0;
+        stallTime += dt;
+        if (stallTime > 1) {
+          ladder[qualityLevel].down();
+          qualityLevel++;
+          stallTime = 0;
+        }
+      } else if (hud.lastFps > 50 && qualityLevel > 0) {
         stallTime = 0;
+        recoverTime += dt;
+        if (recoverTime > 4) {
+          qualityLevel--;
+          ladder[qualityLevel].up();
+          recoverTime = 0;
+        }
+      } else {
+        stallTime = 0;
+        recoverTime = 0;
       }
-    } else {
-      stallTime = 0;
     }
 
     composer.render(dt);

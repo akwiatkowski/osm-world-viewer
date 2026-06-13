@@ -11,6 +11,7 @@ import { createComposer } from "./effects";
 import { buildLamps } from "./lamps";
 import { Minimap } from "./minimap";
 import { buildStaticColliders, Player } from "./player";
+import { buildReeds } from "./reeds";
 import { buildRoads } from "./roads";
 import { SEASONS } from "./season";
 import { DayNight } from "./sky";
@@ -58,6 +59,9 @@ async function init(): Promise<void> {
 
   const water = buildWater(world, terrain);
   scene.add(water.group);
+
+  const reeds = buildReeds(world, (x, z) => terrain.heightAt(x, z));
+  scene.add(reeds.group);
 
   const dayNight = new DayNight(scene, renderer, world.lat);
   // High enough to cross bloom's 1.0 luminance threshold at night exposure.
@@ -117,6 +121,7 @@ async function init(): Promise<void> {
     terrain.setSeason(s);
     vegetation.setSeason(s);
     water.setSeason(s);
+    reeds.setSeason(s);
   };
   applySeason();
   const status = () => hud.setStatus(weather.kind, timeSpeed, timePaused, SEASONS[seasonIdx].name, player.flying);
@@ -194,6 +199,7 @@ async function init(): Promise<void> {
     sunTravelView.copy(dayNight.sunDirection).negate().transformDirection(camera.matrixWorldInverse);
     vegetation.setSun(sunTravelView, dayNight.sun.color, dayNight.dayFactor);
     water.update(elapsed);
+    reeds.update(elapsed);
 
     hud.setTime(hours);
     hud.tickFps(now);

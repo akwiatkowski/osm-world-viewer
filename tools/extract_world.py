@@ -239,6 +239,10 @@ def area_kind(tags):
         return "farmland"
     if tags.get("natural") == "water" or tags.get("landuse") in ("reservoir", "basin"):
         return "water"
+    # Marsh/reedbed/swamp — where mappers actually marked reed beds. Drives
+    # dense reed placement in the renderer (distinct from open water).
+    if tags.get("natural") == "wetland":
+        return "wetland"
     return None
 
 
@@ -301,7 +305,7 @@ class WorldHandler(osmium.SimpleHandler):
         super().__init__()
         self.buildings = []
         self.roads = []
-        self.areas = {"forest": [], "grass": [], "farmland": [], "water": []}
+        self.areas = {"forest": [], "grass": [], "farmland": [], "water": [], "wetland": []}
         self.waterways = []
         self.trees = []        # individual natural=tree nodes
         self.lamps = []        # highway=street_lamp nodes
@@ -342,7 +346,8 @@ def parse_osm():
     handler.apply_file(str(CLIP_PBF), locations=True)
     print(f"  buildings: {len(handler.buildings)}  roads: {len(handler.roads)}")
     print(f"  forest: {len(handler.areas['forest'])}  grass: {len(handler.areas['grass'])}"
-          f"  farmland: {len(handler.areas['farmland'])}  water: {len(handler.areas['water'])}")
+          f"  farmland: {len(handler.areas['farmland'])}  water: {len(handler.areas['water'])}"
+          f"  wetland: {len(handler.areas['wetland'])}")
     print(f"  waterways: {len(handler.waterways)}  trees: {len(handler.trees)}  lamps: {len(handler.lamps)}")
     return handler
 
@@ -473,6 +478,7 @@ def build_world(cfg, osm, heights, cols, rows, center_elev):
         "grass": rings("grass"),
         "farmland": rings("farmland"),
         "water": rings("water"),
+        "wetlands": rings("wetland"),
         "waterways": waterways,
         "trees": [[round(x, 2), round(z, 2)] for x, z in
                   (latlon_to_local(la, lo, lat, lon) for la, lo in osm.trees)],

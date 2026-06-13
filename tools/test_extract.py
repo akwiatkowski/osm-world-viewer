@@ -112,6 +112,8 @@ class TestClassification:
             ({"leisure": "park"}, "grass"),
             ({"landuse": "farmland"}, "farmland"),
             ({"natural": "water"}, "water"),
+            ({"natural": "wetland"}, "wetland"),
+            ({"natural": "wetland", "wetland": "reedbed"}, "wetland"),
             ({"landuse": "residential"}, None),
         ],
     )

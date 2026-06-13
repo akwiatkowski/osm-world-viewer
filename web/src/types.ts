@@ -57,6 +57,8 @@ export interface WorldData {
   grass: Vec2[][];
   farmland: Vec2[][];
   water: Vec2[][];
+  /** natural=wetland (reedbed/marsh/swamp) polygons — dense reed placement. */
+  wetlands: Vec2[][];
   waterways: WaterwayData[];
   trees: Vec2[];
   lamps: Vec2[];

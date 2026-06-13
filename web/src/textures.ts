@@ -412,6 +412,50 @@ export function flowerTexture(): THREE.Texture {
 }
 
 /**
+ * Reed/cattail card — alpha-tested texture for instanced water-edge reeds.
+ * Tall near-vertical blades (so they read as rushes, not fanning grass) with
+ * one brown cattail spike (the classic Typha "sausage"). Near-white green so
+ * the material color can tint it brown for autumn/winter.
+ */
+export function reedBladeTexture(): THREE.Texture {
+  const size = 128;
+  const rng = makeRng(1210);
+  const [canvas, ctx] = makeCanvas(size);
+  ctx.clearRect(0, 0, size, size);
+  const baseX = size / 2;
+  // Several tall, only slightly-splayed blades.
+  for (let b = 0; b < 7; b++) {
+    const lean = (rng() - 0.5) * size * 0.28;
+    const topX = baseX + lean;
+    const w = 1.6 + rng() * 2.2;
+    const topY = size * (0.02 + rng() * 0.12);
+    const g = 150 + rng() * 70;
+    ctx.fillStyle = `rgb(${Math.round(g * 0.62)}, ${Math.round(g)}, ${Math.round(g * 0.5)})`;
+    ctx.beginPath();
+    ctx.moveTo(baseX - w, size);
+    ctx.quadraticCurveTo(baseX - w * 0.4 + lean * 0.5, size * 0.5, topX, topY);
+    ctx.quadraticCurveTo(baseX + w * 0.4 + lean * 0.5, size * 0.5, baseX + w, size);
+    ctx.closePath();
+    ctx.fill();
+  }
+  // One cattail: a slim stem with a brown spike near the top.
+  const stemX = baseX + (rng() - 0.5) * size * 0.18;
+  ctx.strokeStyle = "rgb(120, 150, 70)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(stemX, size);
+  ctx.lineTo(stemX, size * 0.12);
+  ctx.stroke();
+  ctx.fillStyle = "rgb(110, 70, 40)"; // brown spike
+  ctx.beginPath();
+  ctx.ellipse(stemX, size * 0.26, 4.5, size * 0.13, 0, 0, Math.PI * 2);
+  ctx.fill();
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
  * Tileable water normal map: sum of a few sine waves baked into RGB.
  * Two copies scroll against each other at runtime for moving ripples.
  */

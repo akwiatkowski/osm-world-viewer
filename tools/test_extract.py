@@ -1,24 +1,36 @@
 """Unit tests for the pure helpers in extract_world.py (no I/O, no OSM data)."""
 
+import json
 import math
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+import extract_world
 from extract_world import (
     BACKDROP_HALF_M,
     BACKDROP_RESOLUTION,
     area_kind,
     barrier_kind,
+    build_meta,
     build_world,
     building_height,
     building_kind,
+    clean_commune,
     compute_bbox,
+    enrich_place,
+    haversine_m,
     latlon_to_local,
+    load_config,
+    nearest_locality,
     parse_height_m,
     parse_uldk_polygon,
+    place_is_current,
+    rail_electrified,
+    rail_state,
     road_surface,
+    slugify,
 )
 
 
@@ -26,7 +38,7 @@ def _empty_osm():
     """Minimal OSM stand-in: every collection empty (build_world iterates them)."""
     return SimpleNamespace(
         buildings=[], roads=[], waterways=[], trees=[], lamps=[],
-        barriers=[], power_lines=[],
+        barriers=[], power_lines=[], rails=[], stations=[], platforms=[],
         areas={"forest": [], "grass": [], "farmland": [], "water": [], "wetland": []},
     )
 
@@ -211,6 +223,68 @@ class TestBarriersAndPower:
         assert len(world["barriers"]) == 1
 
 
+class TestRailways:
+    CFG = {"name": "T", "lat": 52.0, "lon": 17.0, "size": 1000.0}
+
+    @pytest.mark.parametrize("tags,expected", [
+        ({"railway": "rail"}, "active"),
+        ({"railway": "disused"}, "disused"),
+        ({"railway": "abandoned"}, "abandoned"),
+        ({"railway": "rail", "disused": "yes"}, "disused"),
+        ({"railway": "rail", "disused:railway": "rail"}, "disused"),
+        ({"railway": "rail", "abandoned:railway": "rail"}, "abandoned"),
+    ])
+    def test_rail_state(self, tags, expected):
+        assert rail_state(tags) == expected
+
+    @pytest.mark.parametrize("tags,expected", [
+        ({"electrified": "contact_line"}, True),
+        ({"electrified": "yes"}, True),
+        ({"electrified": "no"}, False),
+        ({}, False),
+    ])
+    def test_rail_electrified(self, tags, expected):
+        assert rail_electrified(tags) == expected
+
+    def test_build_world_emits_rails_with_flags(self):
+        osm = _empty_osm()
+        osm.rails = [
+            {"coords": [(52.0, 17.0), (52.0, 17.001)],
+             "tags": {"railway": "rail", "electrified": "contact_line", "usage": "main"}},
+            {"coords": [(52.0, 17.0), (52.0, 17.001)],
+             "tags": {"railway": "rail", "service": "siding"}},
+            {"coords": [(52.0, 17.0), (52.0, 17.001)], "tags": {"railway": "abandoned"}},
+        ]
+        world = build_world(self.CFG, osm, np.zeros((2, 2)), 2, 2, 0.0)
+        assert len(world["rails"]) == 3
+        main, siding, gone = world["rails"]
+        assert main["electrified"] is True and main["state"] == "active" and main["service"] is None
+        assert siding["service"] == "siding" and siding["electrified"] is False
+        assert gone["state"] == "abandoned"
+
+    def test_build_world_emits_stations_and_platforms(self):
+        osm = _empty_osm()
+        osm.stations = [(52.0, 17.0, {"railway": "station", "name": "Mogilno"}),
+                        (52.001, 17.0, {"railway": "halt", "name": "Foo"})]
+        osm.platforms = [
+            # closed ring → area
+            {"coords": [(52.0, 17.0), (52.0, 17.0005), (52.0005, 17.0005), (52.0, 17.0)],
+             "tags": {"railway": "platform"}},
+            # open line
+            {"coords": [(52.0, 17.0), (52.0, 17.0005)], "tags": {"railway": "platform"}},
+        ]
+        world = build_world(self.CFG, osm, np.zeros((2, 2)), 2, 2, 0.0)
+        stations = world["stations"]
+        assert stations[0]["name"] == "Mogilno" and stations[0]["halt"] is False
+        assert stations[1]["halt"] is True
+        assert world["platforms"][0]["area"] is True
+        assert world["platforms"][1]["area"] is False
+
+    def test_railway_collections_default_empty(self):
+        world = build_world(self.CFG, _empty_osm(), np.zeros((2, 2)), 2, 2, 0.0)
+        assert world["rails"] == [] and world["stations"] == [] and world["platforms"] == []
+
+
 class TestUldkParsing:
     OK = "0\nSRID=4326;POLYGON((17.2143 52.4844,17.2146 52.4844,17.2146 52.4847,17.2143 52.4844))|302112_5.0012.51/21"
 
@@ -229,6 +303,233 @@ class TestUldkParsing:
     ])
     def test_bad_responses_return_none(self, resp):
         assert parse_uldk_polygon(resp) is None
+
+    def test_multipolygon_takes_first_ring(self):
+        # Mogilno returned MULTIPOLYGON parcels that broke the old ((..)) slicer.
+        resp = ("0\nSRID=4326;MULTIPOLYGON(((17.94 52.65,17.95 52.65,17.95 52.66,17.94 52.65)),"
+                "((17.80 52.60,17.81 52.60,17.81 52.61,17.80 52.60)))|123_4.56")
+        pid, ring = parse_uldk_polygon(resp)
+        assert pid == "123_4.56"
+        assert ring[0] == pytest.approx((52.65, 17.94))  # first ring, "lon lat" → (lat, lon)
+        assert len(ring) == 4
+
+    def test_polygon_with_hole_takes_outer_ring(self):
+        resp = ("0\nSRID=4326;POLYGON((17.0 52.0,17.1 52.0,17.1 52.1,17.0 52.0),"
+                "(17.04 52.04,17.06 52.04,17.06 52.06,17.04 52.04))|p")
+        pid, ring = parse_uldk_polygon(resp)
+        assert ring[0] == pytest.approx((52.0, 17.0))
+        assert len(ring) == 4  # outer ring only, hole ignored
+
+
+class TestSlugify:
+    @pytest.mark.parametrize("name,expected", [
+        ("Gorzkie Pole", "gorzkie-pole"),
+        ("Łódź", "lodz"),            # stroke-L must survive (premap, not NFKD)
+        ("Świętej Wandy", "swietej-wandy"),
+        ("Żółć Ćma!", "zolc-cma"),
+        ("  Multiple   Spaces  ", "multiple-spaces"),
+        ("", "place"),               # never empty
+        ("---", "place"),
+    ])
+    def test_slugify(self, name, expected):
+        assert slugify(name) == expected
+
+
+class TestCleanCommune:
+    def test_splits_name_and_type(self):
+        assert clean_commune("Pobiedziska-gmina miejsko-wiejska") == ("Pobiedziska", "miejsko-wiejska")
+        assert clean_commune("Warszawa-gmina miejska") == ("Warszawa", "miejska")
+
+    def test_plain_string_passes_through(self):
+        assert clean_commune("Whatever") == ("Whatever", None)
+
+    def test_none_and_empty(self):
+        assert clean_commune(None) == (None, None)
+        assert clean_commune("") == (None, None)
+
+
+class TestCatalogMatch:
+    LOCS = [
+        {"name": "Jerzyn", "latitude": 52.4972, "longitude": 17.2255,
+         "province": "wielkopolskie", "commune": "Pobiedziska-gmina miejsko-wiejska",
+         "population": 0, "kind": "village"},
+        {"name": "Warszawa", "latitude": 52.2319, "longitude": 21.0067,
+         "province": "mazowieckie", "commune": "Warszawa-gmina miejska",
+         "population": 1702139, "kind": "city"},
+    ]
+
+    def test_haversine_known_distance(self):
+        # ~1 deg latitude ≈ 111.2 km.
+        assert haversine_m(52.0, 17.0, 53.0, 17.0) == pytest.approx(111195, rel=0.01)
+
+    def test_nearest_picks_closest(self):
+        loc, d = nearest_locality(52.4858, 17.2135, self.LOCS)
+        assert loc["name"] == "Jerzyn"
+        assert d == pytest.approx(1506, rel=0.02)
+
+    def test_nearest_empty_catalog(self):
+        loc, d = nearest_locality(52.0, 17.0, [])
+        assert loc is None
+        assert d == float("inf")
+
+    def test_exact_match_inherits_population(self):
+        # Same name + ~0 m → the place *is* that locality.
+        meta = enrich_place({"name": "Warszawa", "lat": 52.2319, "lon": 21.0067}, self.LOCS)
+        assert meta["province"] == "mazowieckie"
+        assert meta["population"] == 1702139
+        assert meta["kind"] == "city"
+        assert meta["communeName"] == "Warszawa"
+
+    def test_name_match_at_distance_still_inherits(self):
+        # Centering on Mogilno's train station (~270 m from the town centroid):
+        # same name within the grouping radius → inherit population, not just group.
+        meta = enrich_place({"name": "Mogilno", "lat": 52.65859, "lon": 17.94618}, [
+            {"name": "Mogilno", "latitude": 52.6578, "longitude": 17.95,
+             "province": "kujawsko-pomorskie", "commune": "Mogilno-gmina miejsko-wiejska",
+             "population": 12465, "kind": "city"},
+        ])
+        assert meta["population"] == 12465
+        assert meta["kind"] == "city"
+        assert meta["communeName"] == "Mogilno"
+
+    def test_nearby_borrows_grouping_only(self):
+        # Custom pin (Gorzkie Pole) near Jerzyn: groups under it, but no population.
+        meta = enrich_place({"name": "Gorzkie Pole", "lat": 52.4858, "lon": 17.2135}, self.LOCS)
+        assert meta["province"] == "wielkopolskie"
+        assert meta["communeName"] == "Pobiedziska"
+        assert meta["population"] is None        # not inherited from Jerzyn
+        assert meta["kind"] == "village"
+        assert meta["matchedLocality"] == "Jerzyn"
+
+    def test_no_catalog_leaves_grouping_blank(self):
+        meta = enrich_place({"name": "Nowhere", "lat": 52.0, "lon": 17.0}, [])
+        assert meta["province"] is None
+        assert meta["commune"] is None
+        assert meta["matchDistanceM"] is None
+
+
+class TestLoadConfig:
+    def _write(self, tmp_path, monkeypatch, payload):
+        cfg = tmp_path / "config.json"
+        cfg.write_text(json.dumps(payload), encoding="utf-8")
+        monkeypatch.setattr(extract_world, "CONFIG_PATH", cfg)
+
+    def test_places_list_applies_defaults_and_overrides(self, tmp_path, monkeypatch):
+        self._write(tmp_path, monkeypatch, {
+            "tile_size_meters": 1000, "fetch_parcels": True, "max_plot_area_m2": 1500,
+            "places": [
+                {"name": "Aville", "lat": 52.0, "lon": 17.0},
+                {"name": "Btown", "lat": 51.5, "lon": 18.0, "size_meters": 1800},
+            ],
+        })
+        cfg = load_config([])
+        assert cfg["output"] is None
+        a, b = cfg["places"]
+        assert (a["slug"], a["size"], a["fetch_parcels"], a["max_plot_area"]) == ("aville", 1000.0, True, 1500.0)
+        assert b["size"] == 1800.0  # per-place override
+
+    def test_backward_compat_single_place(self, tmp_path, monkeypatch):
+        self._write(tmp_path, monkeypatch, {
+            "name": "Oldstyle", "lat": 52.0, "lon": 17.0, "size_meters": 1200,
+        })
+        cfg = load_config([])
+        assert len(cfg["places"]) == 1
+        assert cfg["places"][0]["slug"] == "oldstyle"
+        assert cfg["places"][0]["size"] == 1200.0
+
+    def test_place_filter_by_slug(self, tmp_path, monkeypatch):
+        self._write(tmp_path, monkeypatch, {
+            "places": [
+                {"name": "Aville", "lat": 52.0, "lon": 17.0},
+                {"name": "Btown", "lat": 51.5, "lon": 18.0},
+            ],
+        })
+        cfg = load_config(["--place", "btown"])
+        assert [p["slug"] for p in cfg["places"]] == ["btown"]
+
+    def test_cli_adhoc_overrides_config(self, tmp_path, monkeypatch):
+        self._write(tmp_path, monkeypatch, {"places": [{"name": "X", "lat": 1.0, "lon": 1.0}]})
+        cfg = load_config(["--lat", "52.0", "--lon", "19.0", "--name", "Ad Hoc",
+                           "--size", "1500", "--output", str(tmp_path / "w.json")])
+        assert len(cfg["places"]) == 1
+        assert cfg["places"][0]["slug"] == "ad-hoc"
+        assert cfg["places"][0]["size"] == 1500.0
+        assert cfg["output"] == tmp_path / "w.json"
+
+    def test_force_flag_defaults_off(self, tmp_path, monkeypatch):
+        self._write(tmp_path, monkeypatch, {"places": [{"name": "X", "lat": 1.0, "lon": 1.0}]})
+        assert load_config([])["force"] is False
+        assert load_config(["--force"])["force"] is True
+
+
+class TestPlaceIsCurrent:
+    """place_is_current decides whether `make extract` may skip a place."""
+
+    def _place(self, slug="aville", lat=52.0, lon=17.0, size=1000.0):
+        return {"slug": slug, "name": "Aville", "lat": lat, "lon": lon, "size": size}
+
+    def _extract_to(self, tmp_path, monkeypatch, place, **meta_overrides):
+        """Write a world.json + meta.json for `place` under a temp PLACES_DIR."""
+        monkeypatch.setattr(extract_world, "PLACES_DIR", tmp_path)
+        place_dir = tmp_path / place["slug"]
+        place_dir.mkdir(parents=True)
+        (place_dir / "world.json").write_text('{"buildings":[]}', encoding="utf-8")
+        meta = {"slug": place["slug"], "lat": place["lat"], "lon": place["lon"],
+                "sizeMeters": place["size"], **meta_overrides}
+        (place_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        return place_dir
+
+    def test_fully_extracted_and_matching_is_current(self, tmp_path, monkeypatch):
+        place = self._place()
+        self._extract_to(tmp_path, monkeypatch, place)
+        assert place_is_current(place) is True
+
+    def test_missing_place_dir_is_not_current(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(extract_world, "PLACES_DIR", tmp_path)
+        assert place_is_current(self._place()) is False
+
+    def test_missing_meta_is_not_current(self, tmp_path, monkeypatch):
+        place = self._place()
+        place_dir = self._extract_to(tmp_path, monkeypatch, place)
+        (place_dir / "meta.json").unlink()
+        assert place_is_current(place) is False
+
+    def test_empty_world_is_not_current(self, tmp_path, monkeypatch):
+        place = self._place()
+        place_dir = self._extract_to(tmp_path, monkeypatch, place)
+        (place_dir / "world.json").write_text("", encoding="utf-8")
+        assert place_is_current(place) is False
+
+    def test_corrupt_meta_is_not_current(self, tmp_path, monkeypatch):
+        place = self._place()
+        place_dir = self._extract_to(tmp_path, monkeypatch, place)
+        (place_dir / "meta.json").write_text("{not json", encoding="utf-8")
+        assert place_is_current(place) is False
+
+    @pytest.mark.parametrize("changed", [
+        {"lat": 52.5}, {"lon": 18.0}, {"size": 1800.0},
+    ])
+    def test_config_change_invalidates(self, tmp_path, monkeypatch, changed):
+        # Extract one tile, then edit the place's center/size in config → stale.
+        on_disk = self._place()
+        self._extract_to(tmp_path, monkeypatch, on_disk)
+        assert place_is_current({**on_disk, **changed}) is False
+
+
+class TestMeta:
+    def test_build_meta_carries_stats_and_grouping(self):
+        place = {"slug": "x", "name": "X", "lat": 52.0, "lon": 17.0, "size": 1000.0}
+        world = {"buildings": [{}, {}, {}]}
+        enrichment = {
+            "province": "wielkopolskie", "commune": "Pobiedziska-gmina miejsko-wiejska",
+            "communeName": "Pobiedziska", "communeType": "miejsko-wiejska",
+            "population": None, "kind": "village",
+        }
+        meta = build_meta(place, world, enrichment)
+        assert meta["buildingCount"] == 3
+        assert meta["areaM2"] == 1_000_000.0
+        assert meta["province"] == "wielkopolskie"
+        assert meta["communeName"] == "Pobiedziska"
 
 
 class TestBackdrop:

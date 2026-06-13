@@ -24,7 +24,7 @@ const KIND_HEIGHT: Record<string, number> = {
   church: 12, block: 12, commercial: 8, industrial: 8, barn: 6, garage: 3, house: 6,
 };
 
-type LabelStyle = "place" | "building" | "road";
+type LabelStyle = "place" | "building" | "road" | "station";
 
 interface Label {
   sprite: THREE.Sprite;
@@ -50,8 +50,10 @@ function makeLabel(text: string, style: LabelStyle, worldHeight: number): Label 
   const h = canvas.height / dpr;
 
   // Background pill — colour keyed to the label kind.
-  const bg = style === "road" ? "rgba(26,48,84,0.78)" : "rgba(12,16,22,0.72)";
-  const accent = style === "place" ? "#ffd98a" : "#ffffff";
+  const bg = style === "road" ? "rgba(26,48,84,0.78)"
+    : style === "station" ? "rgba(28,54,40,0.82)"  // railway green
+    : "rgba(12,16,22,0.72)";
+  const accent = style === "place" ? "#ffd98a" : style === "station" ? "#bfe9c6" : "#ffffff";
   const r = h / 2;
   ctx.fillStyle = bg;
   ctx.beginPath();
@@ -138,6 +140,13 @@ export function buildLabels(world: WorldData, heightAt: (x: number, z: number) =
   }
   for (const [name, { mid }] of best) {
     add(makeLabel(name, "road", 2.6), mid[0], heightAt(mid[0], mid[1]) + 3, mid[1]);
+  }
+
+  // Railway stations / halts — a green sign floating above the platform.
+  for (const st of world.stations ?? []) {
+    if (!st.name) continue;
+    add(makeLabel(`🚉 ${st.name}`, "station", st.halt ? 2.8 : 3.6),
+        st.x, heightAt(st.x, st.z) + (st.halt ? 4.5 : 6), st.z);
   }
 
   return {

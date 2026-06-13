@@ -13,11 +13,13 @@ import { buildFences } from "./fences";
 import { buildLabels } from "./labels";
 import { buildLamps } from "./lamps";
 import { buildPowerLines } from "./power";
+import { buildRails } from "./rails";
 import { Minimap } from "./minimap";
 import { buildStaticColliders, Player } from "./player";
 import { buildReeds } from "./reeds";
 import { buildRoads } from "./roads";
 import { ControlPanel } from "./controls";
+import { loadManifest, resolveSlug, tileBase, worldUrl } from "./places";
 import { SEASONS, seasonForDay } from "./season";
 import { DayNight } from "./sky";
 import { Terrain } from "./terrain";
@@ -31,9 +33,19 @@ import { Wind } from "./wind";
 const PHYSICS_DT = 1 / 60;
 
 async function init(): Promise<void> {
+  // Which place are we loading? The manifest lists every prepared place; the
+  // ?place=<slug> query picks one (default: the first). Switching place in the
+  // panel just sets the query and reloads — the scene is built once at startup.
+  const manifest = await loadManifest();
+  const requestedSlug = new URLSearchParams(location.search).get("place");
+  const slug = resolveSlug(manifest, requestedSlug);
+  if (!slug) {
+    throw new Error("No places extracted yet — add places to config.json and run `make extract`.");
+  }
+
   const [world] = await Promise.all([
-    fetch("./world.json").then((r) => {
-      if (!r.ok) throw new Error(`world.json missing (${r.status}) — run tools/extract_world.py first`);
+    fetch(worldUrl(slug)).then((r) => {
+      if (!r.ok) throw new Error(`world for "${slug}" missing (${r.status}) — run tools/extract_world.py first`);
       return r.json() as Promise<WorldData>;
     }),
     RAPIER.init(),
@@ -62,6 +74,9 @@ async function init(): Promise<void> {
   scene.add(buildings.group);
 
   scene.add(buildRoads(world, (x, z) => terrain.heightAt(x, z)));
+
+  // Railways: ballast + rails + sleepers, platforms (station names are labels).
+  scene.add(buildRails(world, (x, z) => terrain.heightAt(x, z)));
 
   const vegetation = buildVegetation(world, (x, z) => terrain.heightAt(x, z));
   scene.add(vegetation.group);
@@ -221,6 +236,15 @@ async function init(): Promise<void> {
   const panel = new ControlPanel({
     worldName: world.name,
     lat: world.lat,
+    places: manifest,
+    currentSlug: slug,
+    // Switching place = set ?place= and reload; the scene is built once at boot.
+    onSelectPlace: (next) => {
+      if (next === slug) return;
+      const url = new URL(location.href);
+      url.searchParams.set("place", next);
+      location.assign(url.toString());
+    },
     windDirDeg: THREE.MathUtils.radToDeg(wind.direction),
     powerLines: power.group.visible,
     borders: true,
@@ -255,7 +279,7 @@ async function init(): Promise<void> {
   // it teleports: clamp to the tile (terrain collider only covers it) and snap
   // to the ground, keeping the current facing.
   const teleHalf = world.sizeMeters / 2;
-  const minimap = new Minimap(world.lat, world.lon, panel.minimapContainer(), (x, z) => {
+  const minimap = new Minimap(world.lat, world.lon, panel.minimapContainer(), tileBase(slug), (x, z) => {
     const cx = THREE.MathUtils.clamp(x, -teleHalf, teleHalf);
     const cz = THREE.MathUtils.clamp(z, -teleHalf, teleHalf);
     player.teleport(new THREE.Vector3(cx, terrain.heightAt(cx, cz) + 1.5, cz));

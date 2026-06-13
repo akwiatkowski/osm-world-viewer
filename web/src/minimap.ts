@@ -34,12 +34,15 @@ export class Minimap {
 
   /**
    * @param container the panel slot the map renders into.
+   * @param tileBase URL prefix where this place's slippy tiles live (e.g.
+   *   "./data/places/<slug>/tiles"). The extractor copies them there.
    * @param onTeleport called with local meters (x, z) when the map is clicked.
    */
   constructor(
     private readonly centerLat: number,
     private readonly centerLon: number,
     container: HTMLElement,
+    private readonly tileBase: string,
     onTeleport?: (x: number, z: number) => void,
   ) {
     this.canvas = document.createElement("canvas");
@@ -117,7 +120,7 @@ export class Minimap {
     const img = new Image();
     img.onload = () => this.tiles.set(key, img);
     img.onerror = () => this.tiles.set(key, "missing");
-    img.src = `./tiles/${key}.png`;
+    img.src = `${this.tileBase}/${key}.png`;
     return null;
   }
 

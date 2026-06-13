@@ -14,7 +14,9 @@
  */
 
 import type { LookMode } from "./effects";
+import { buildTree, comparePlaces, type SortKey, type VoivodeshipGroup } from "./places";
 import { dateFromDayOfYear, dayOfYearFromDate, sunEvents } from "./solar";
+import type { PlaceMeta } from "./types";
 import type { WeatherKind } from "./weather";
 
 /** Live scene state pushed in every frame for the read-only readouts + sync. */
@@ -48,6 +50,12 @@ export interface QualityInitial {
 export interface PanelBindings {
   worldName: string;
   lat: number;
+  /** Every prepared place, for the voivodeship → gmina → place browse tree. */
+  places: PlaceMeta[];
+  /** Slug of the place currently loaded (highlighted, non-clickable). */
+  currentSlug: string;
+  /** Called with a slug to switch place (caller reloads with ?place=). */
+  onSelectPlace(slug: string): void;
   windDirDeg: number;
   /** Initial visibility of the (procedural) power lines toggle. */
   powerLines: boolean;
@@ -111,7 +119,18 @@ export class ControlPanel {
     windDir: HTMLInputElement;
     windStr: HTMLInputElement;
     fog: HTMLInputElement;
+    voi: HTMLSelectElement;
+    gmina: HTMLSelectElement;
+    psort: HTMLSelectElement;
+    placelist: HTMLElement;
   };
+
+  // Places browse state. The tree is rebuilt when the sort key changes.
+  private placeSort: SortKey = "name";
+  private placeTree: VoivodeshipGroup[] = [];
+  private selVoi = "";
+  /** Selected gmina commune-key, or "*" for all gminas in the voivodeship. */
+  private selGmina = "*";
 
   constructor(private readonly b: PanelBindings) {
     const root = document.createElement("div");
@@ -138,10 +157,15 @@ export class ControlPanel {
       windDir: q("#c-winddir"),
       windStr: q("#c-windstr"),
       fog: q("#c-fog"),
+      voi: q("#c-voi"),
+      gmina: q("#c-gmina"),
+      psort: q("#c-psort"),
+      placelist: q("#c-placelist"),
     };
 
     this.initQuality();
     this.wireEvents();
+    this.initPlaces();
     this.setOpen(false);
   }
 
@@ -272,6 +296,16 @@ export class ControlPanel {
     on("#c-power", "change", (e) => b.setPowerLines(e.checked));
     on("#c-borders", "change", (e) => b.setBorders(e.checked));
 
+    // Places browse: voivodeship → gmina → place list, re-sortable.
+    on("#c-voi", "change", (e) => { this.selVoi = e.value; this.selGmina = "*"; this.populateGminas(); this.renderPlaceList(); });
+    on("#c-gmina", "change", (e) => { this.selGmina = e.value; this.renderPlaceList(); });
+    on("#c-psort", "change", (e) => { this.placeSort = e.value as SortKey; this.placeTree = buildTree(b.places, this.placeSort); this.renderPlaceList(); });
+    this.el.placelist.addEventListener("click", (e) => {
+      const row = (e.target as HTMLElement).closest("[data-slug]") as HTMLElement | null;
+      const slug = row?.dataset.slug;
+      if (slug && slug !== b.currentSlug) b.onSelectPlace(slug);
+    });
+
     // Click a sun-time (or a period's name → its centre) to time-travel there.
     this.el.sun.addEventListener("click", (e) => {
       const t = (e.target as HTMLElement).closest("[data-h]") as HTMLElement | null;
@@ -315,6 +349,86 @@ export class ControlPanel {
     });
   }
 
+  // --- Places browse --------------------------------------------------------
+
+  /** Build the tree, default the selection to where we currently are, render. */
+  private initPlaces(): void {
+    this.placeTree = buildTree(this.b.places, this.placeSort);
+    const here = this.b.places.find((p) => p.slug === this.b.currentSlug);
+    // Default the selection to where we currently are. Unmatched places (null
+    // province/commune) live in the "—" bucket buildTree creates, so map null
+    // to that key rather than falling through to the first voivodeship.
+    this.selVoi = here ? (here.province ?? "—") : (this.placeTree[0]?.name ?? "");
+    this.selGmina = here ? (here.commune ?? "—") : "*";
+
+    // Voivodeship options (name-sorted; stable across sort changes).
+    this.el.voi.replaceChildren(...this.placeTree.map((v) => {
+      const o = document.createElement("option");
+      o.value = v.name;
+      o.textContent = v.name;
+      return o;
+    }));
+    this.el.voi.value = this.selVoi;
+    this.populateGminas();
+    this.renderPlaceList();
+  }
+
+  /** Repopulate the gmina select for the selected voivodeship. */
+  private populateGminas(): void {
+    const voi = this.placeTree.find((v) => v.name === this.selVoi);
+    const opts: HTMLOptionElement[] = [];
+    const all = document.createElement("option");
+    all.value = "*";
+    all.textContent = `all gminas (${voi?.gminas.reduce((n, g) => n + g.places.length, 0) ?? 0})`;
+    opts.push(all);
+    for (const g of voi?.gminas ?? []) {
+      const o = document.createElement("option");
+      o.value = g.key;
+      o.textContent = `${g.name}${g.type ? ` (${g.type})` : ""} · ${g.places.length}`;
+      opts.push(o);
+    }
+    this.el.gmina.replaceChildren(...opts);
+    // Keep the current gmina selected if it's still valid, else fall back to all.
+    if (!opts.some((o) => o.value === this.selGmina)) this.selGmina = "*";
+    this.el.gmina.value = this.selGmina;
+  }
+
+  /** Render the clickable place rows for the current voivodeship + gmina + sort. */
+  private renderPlaceList(): void {
+    const voi = this.placeTree.find((v) => v.name === this.selVoi);
+    let places: PlaceMeta[] = [];
+    if (voi) {
+      if (this.selGmina === "*") {
+        places = voi.gminas.flatMap((g) => g.places).sort((a, b) => comparePlaces(a, b, this.placeSort));
+      } else {
+        places = voi.gminas.find((g) => g.key === this.selGmina)?.places ?? [];
+      }
+    }
+    const rows = places.map((p) => {
+      const row = document.createElement("div");
+      row.className = "place-row" + (p.slug === this.b.currentSlug ? " current" : "");
+      row.dataset.slug = p.slug;
+      const name = document.createElement("span");
+      name.className = "pl-name";
+      name.textContent = p.name;
+      const stat = document.createElement("span");
+      stat.className = "pl-stat";
+      stat.textContent = this.placeStat(p);
+      row.append(name, stat);
+      return row;
+    });
+    this.el.placelist.replaceChildren(...rows);
+  }
+
+  /** One-line stat for a place row: population (if known) · buildings · area. */
+  private placeStat(p: PlaceMeta): string {
+    const parts: string[] = [];
+    if (p.population != null) parts.push(`${p.population.toLocaleString("pl")} pop`);
+    parts.push(`${p.buildingCount} bld`);
+    parts.push(`${(p.areaM2 / 1e6).toFixed(2)} km²`);
+    return parts.join(" · ");
+  }
+
   private markup(): string {
     const opt = (vals: (string | number)[], labels?: string[]) =>
       vals.map((v, i) => `<option value="${v}">${labels ? labels[i] : v}</option>`).join("");
@@ -326,6 +440,14 @@ export class ControlPanel {
         <div class="v-sun sun"></div>
       </div>
       <div class="map" id="c-minimap"></div>
+
+      <div class="grp">Place</div>
+      <div id="c-places">
+        <label>Voivodeship <select id="c-voi"></select></label>
+        <label>Gmina <select id="c-gmina"></select></label>
+        <label>Sort <select id="c-psort">${opt(["name", "population", "buildings"], ["name", "population", "buildings"])}</select></label>
+        <div class="placelist" id="c-placelist"></div>
+      </div>
 
       <div class="grp">Time</div>
       <label>Date <input type="date" id="c-date" value="2025-06-21"></label>
@@ -403,6 +525,17 @@ export class ControlPanel {
                       background: rgba(106,176,255,0.18); color: #cfe3ff; font: inherit;
                       border: 1px solid rgba(106,176,255,0.4); border-radius: 6px; }
       #panel button:hover { background: rgba(106,176,255,0.3); }
+      #panel .placelist { max-height: 168px; overflow-y: auto; margin-top: 4px;
+                          border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; }
+      #panel .place-row { display: flex; flex-direction: column; gap: 1px;
+                          padding: 4px 8px; cursor: pointer;
+                          border-bottom: 1px solid rgba(255,255,255,0.05); }
+      #panel .place-row:last-child { border-bottom: none; }
+      #panel .place-row:hover { background: rgba(106,176,255,0.14); }
+      #panel .place-row.current { background: rgba(106,176,255,0.22); cursor: default; }
+      #panel .place-row.current .pl-name::after { content: " ●"; color: #6ab0ff; font-size: 9px; }
+      #panel .pl-name { font-size: 12px; }
+      #panel .pl-stat { font-size: 10px; opacity: 0.6; }
     `;
     document.head.appendChild(style);
   }

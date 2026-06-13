@@ -293,6 +293,44 @@ export function gravelTexture(): THREE.Texture {
   return toTexture(canvas, 3);
 }
 
+/**
+ * Railway track bed: grey ballast with dark creosote sleepers (ties) banded
+ * across the width, repeating along the length. Drawn so one 256px tile spans
+ * RAIL_BED_REPEAT_M metres of track (set via toTexture) → ~0.6 m tie spacing.
+ * U runs across the bed width, V along its length, matching the ribbon UVs.
+ */
+export const RAIL_BED_REPEAT_M = 2.4;
+export function railBedTexture(): THREE.Texture {
+  const size = 256;
+  const rng = makeRng(4711);
+  const [canvas, ctx] = makeCanvas(size);
+  // Ballast base + crushed-stone speckle.
+  ctx.fillStyle = "#7c756b";
+  ctx.fillRect(0, 0, size, size);
+  for (let i = 0; i < 1800; i++) {
+    const shade = 0.55 + rng() * 0.7;
+    ctx.fillStyle = `rgb(${Math.round(128 * shade)}, ${Math.round(120 * shade)}, ${Math.round(108 * shade)})`;
+    ctx.beginPath();
+    ctx.arc(rng() * size, rng() * size, 0.6 + rng() * 2.0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Four sleepers per tile (0.6 m apart), each ~0.26 m wide, banded across U.
+  const period = size / 4;
+  const tie = period * 0.42;
+  for (let s = 0; s < 4; s++) {
+    const y = s * period + (period - tie) / 2;
+    ctx.fillStyle = "#3b2e22";
+    ctx.fillRect(0, y, size, tie);
+    // Faint grain streaks so ties don't read as flat bars.
+    for (let k = 0; k < 40; k++) {
+      ctx.fillStyle = `rgba(20,14,9,${0.15 + rng() * 0.2})`;
+      ctx.fillRect(rng() * size, y + rng() * tie, 6 + rng() * 18, 1);
+    }
+  }
+  addNoise(ctx, size, 0.06, rng);
+  return toTexture(canvas, RAIL_BED_REPEAT_M);
+}
+
 /** Ground grass — green noise blobs; terrain tints it via vertex colors. */
 export function groundMaps(): SurfaceMaps {
   const size = 512;

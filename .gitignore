@@ -2,12 +2,16 @@
 config.json
 
 # Generated data (cheap to regenerate from the OSM/SRTM inputs).
+# Worlds + manifest now live under ~/projects/output/osm-explorer-2, surfaced
+# to the dev server via this symlink — never commit either.
 cache/
 web/public/world.json
+web/public/data
 
 # Toolchains
 tools/.venv/
 tools/__pycache__/
+node_modules/
 web/node_modules/
 web/dist/
 

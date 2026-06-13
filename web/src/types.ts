@@ -60,6 +60,31 @@ export interface PowerLineData {
   minor: boolean;
 }
 
+/** railway=rail/... track — ballast + rails + sleepers in rails.ts. */
+export interface RailData {
+  path: Vec2[];
+  state: "active" | "disused" | "abandoned";
+  /** Overhead contact wire present (drives future catenary). */
+  electrified: boolean;
+  /** siding/yard/spur/crossover → thinner service track; null = mainline. */
+  service: string | null;
+}
+
+/** railway=station/halt node — a name label + (for stations) a small building. */
+export interface StationData {
+  x: number;
+  z: number;
+  name: string | null;
+  /** true = halt (minor stop, no building); false = full station. */
+  halt: boolean;
+}
+
+/** railway=platform — raised slab. `area` rings are closed; else a line. */
+export interface PlatformData {
+  path: Vec2[];
+  area: boolean;
+}
+
 /** Coarse wide-area heightfield ringing the tile — the distant backdrop. */
 export interface BackdropData {
   cols: number;
@@ -93,6 +118,46 @@ export interface WorldData {
   barriers?: BarrierData[];
   /** power=line/minor_line overhead lines (older worlds omit it). */
   powerLines?: PowerLineData[];
+  /** railway track ways (older worlds omit it). */
+  rails?: RailData[];
+  /** railway=station/halt named points (older worlds omit it). */
+  stations?: StationData[];
+  /** railway=platform slabs (older worlds omit it). */
+  platforms?: PlatformData[];
   /** Optional coarse distant terrain (older worlds omit it). */
   backdrop?: BackdropData;
+}
+
+/**
+ * One prepared place, as written to places/<slug>/meta.json and aggregated into
+ * manifest.json by the extractor. Drives the voivodeship → gmina → place browse
+ * tree in the control panel. `population` is null for villages the catalog
+ * doesn't track; `province`/`communeName` are null when no catalog match.
+ */
+export interface PlaceMeta {
+  slug: string;
+  name: string;
+  lat: number;
+  lon: number;
+  sizeMeters: number;
+  /** Square tile coverage (sizeMeters²). */
+  areaM2: number;
+  /** Buildings extracted in this tile — the runtime "size" sort key. */
+  buildingCount: number;
+  /** Voivodeship, e.g. "wielkopolskie", or null when unmatched. */
+  province: string | null;
+  /** Raw catalog commune string (grouping key), e.g. "Pobiedziska-gmina ...". */
+  commune: string | null;
+  /** Cleaned gmina display name, e.g. "Pobiedziska". */
+  communeName: string | null;
+  /** Gmina type, e.g. "miejsko-wiejska", or null. */
+  communeType: string | null;
+  /** Inhabitants when known (cities + some villages), else null. */
+  population: number | null;
+  kind: string;
+}
+
+/** manifest.json: every prepared place the dev server can serve. */
+export interface Manifest {
+  places: PlaceMeta[];
 }

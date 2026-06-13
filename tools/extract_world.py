@@ -28,10 +28,12 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.request
 from pathlib import Path
 
@@ -49,10 +51,28 @@ from rasterio.windows import from_bounds
 PROJECT_ROOT = Path(__file__).parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config.json"
 CACHE_DIR = PROJECT_ROOT / "cache"
-OUTPUT_PATH = PROJECT_ROOT / "web" / "public" / "world.json"
+
+# Generated worlds + the prepared-places manifest live outside the repo, under
+# the shared ~/projects/llm/output tree (mirrors ~/projects/llm/input). The dev
+# server reaches them via web/public/data, a gitignored symlink to OUTPUT_ROOT.
+# Each place gets its own subdirectory.
+OUTPUT_ROOT = Path.home() / "projects/llm/output/osm-explorer-2"
+PLACES_DIR = OUTPUT_ROOT / "places"
+MANIFEST_PATH = OUTPUT_ROOT / "manifest.json"
 
 OSM_PBF = Path("/Users/olek/projects/llm/input/osm/poland-latest.osm.pbf")
 DEM_TIF = Path("/Users/olek/projects/llm/input/elevation/srtm/poland-srtm3-90m.tif")
+# Merged Polish localities catalog (~44k records: name, lat/lon, province,
+# commune, population). Used to slot each extracted place into the
+# voivodeship -> gmina -> place tree by nearest match. See
+# ~/projects/llm/input/geo/polish-cities for how it's built.
+LOCALITIES_PATH = Path.home() / "projects/llm/input/geo/polish-cities/processed/localities.json"
+# A config place is matched to the nearest catalog locality within this radius.
+# A town centroid can sit several hundred metres from a chosen tile center (e.g.
+# centering on the train station), so the *name* — not a tight distance — decides
+# whether the place IS that locality (inherit population/kind) or merely sits near
+# it (borrow province/commune for grouping only).
+GROUP_MATCH_M = 3000.0
 # Local UMP-pcPL slippy tile cache (ump.waw.pl) — minimap source, offline.
 UMP_TILES = Path.home() / "projects/self/odkrywajacpolske/env/full/public/local/tiles/ump"
 # Minimap zoom levels: z16 ~370 m/tile at 52N (close), z14 for overview.
@@ -74,6 +94,11 @@ PARCEL_FENCE_HEIGHT = 0.9
 # Don't fence parcels larger than this (m²) — big rural/field plots aren't
 # garden boundaries. Override with config.json "max_plot_area_m2".
 MAX_PLOT_AREA_M2 = 2000.0
+# Parcel fetching makes one live ULDK request per building, so big town tiles
+# (thousands of buildings) would take an hour+. Auto-defer parcels when a tile
+# has more buildings than this; --force-parcels overrides (run it as a final
+# pass for the big tiles once the worlds themselves are extracted).
+PARCEL_BUILDING_LIMIT = 500
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -137,21 +162,56 @@ BARRIER_KINDS = {
 # distribution classes use simple poles; `minor` picks pole height/material.
 POWER_LINE_VALUES = {"line", "minor_line"}
 
+# railway=* way values rendered as track (ballast + rails + sleepers). Heavy
+# rail + narrow gauge + the historic states; trams/light_rail are rare in the
+# small towns we target but render the same way. service sidings/yards render
+# thinner. railway=construction/proposed are skipped.
+RAIL_WAY_VALUES = {"rail", "narrow_gauge", "light_rail", "tram", "disused", "abandoned"}
+
 
 # ---------------------------------------------------------------------------
 # Config / CLI
 # ---------------------------------------------------------------------------
 
+def _place_record(name, lat, lon, size, fetch_parcels, max_plot_area):
+    """Normalize one place into the dict the rest of the pipeline consumes."""
+    return {
+        "name": name or "Unnamed",
+        "slug": slugify(name or "place"),
+        "lat": lat,
+        "lon": lon,
+        "size": float(size),
+        "fetch_parcels": bool(fetch_parcels),
+        "max_plot_area": float(max_plot_area),
+    }
+
+
 def load_config(argv=None):
-    """Merge config.json with CLI overrides. CLI wins."""
-    parser = argparse.ArgumentParser(description="Extract OSM world tile")
-    parser.add_argument("--lat", type=float, help="Center latitude")
-    parser.add_argument("--lon", type=float, help="Center longitude")
+    """
+    Resolve the list of places to extract from config.json + CLI overrides.
+
+    Returns {"places": [place_record, ...], "output": Path|None}. When --output
+    is given (only meaningful with a single ad-hoc --lat/--lon place) the world
+    is written there verbatim and the manifest/meta side outputs are skipped.
+
+    Config schema (new): a `places` list plus shared defaults
+    (`tile_size_meters`, `fetch_parcels`, `max_plot_area_m2`); each place may
+    override `size_meters`. The old single-place schema (top-level lat/lon/name)
+    is still accepted for backward compatibility.
+    """
+    parser = argparse.ArgumentParser(description="Extract OSM world tile(s)")
+    parser.add_argument("--lat", type=float, help="Center latitude (ad-hoc single place)")
+    parser.add_argument("--lon", type=float, help="Center longitude (ad-hoc single place)")
     parser.add_argument("--size", type=float, help="Tile size in meters (square)")
     parser.add_argument("--name", type=str, help="Display name of the place")
-    parser.add_argument("--output", type=str, help="Output JSON path")
+    parser.add_argument("--place", type=str, help="Extract only this slug from config.json")
+    parser.add_argument("--output", type=str, help="Write world.json here (ad-hoc; skips manifest/meta)")
     parser.add_argument("--parcels", action="store_true",
-                        help="Fetch GUGiK cadastral plot borders (network; cached under GUGIK_CACHE_DIR)")
+                        help="Force GUGiK plot borders on for ALL places, ignoring the "
+                             "per-tile building-count limit (the final heavy pass; network, cached)")
+    parser.add_argument("--force", action="store_true",
+                        help="Re-extract every place even if it is already on disk "
+                             "(default: skip places whose world.json/meta.json match config)")
     args = parser.parse_args(argv)
 
     config = {}
@@ -159,22 +219,48 @@ def load_config(argv=None):
         with open(CONFIG_PATH) as f:
             config = json.load(f)
 
-    lat = args.lat if args.lat is not None else config.get("lat")
-    lon = args.lon if args.lon is not None else config.get("lon")
-    if lat is None or lon is None:
-        print("ERROR: no coordinates. Provide --lat/--lon or create config.json")
-        print("       (copy config.example.json and fill in a place you like)")
+    default_size = config.get("tile_size_meters", config.get("size_meters", 1000.0))
+    default_parcels = config.get("fetch_parcels", False)
+    max_plot_area = config.get("max_plot_area_m2", MAX_PLOT_AREA_M2)
+
+    # Ad-hoc single place straight from the CLI (--lat/--lon win over config).
+    if args.lat is not None and args.lon is not None:
+        place = _place_record(
+            args.name or "Unnamed", args.lat, args.lon,
+            args.size or default_size, args.parcels or default_parcels, max_plot_area)
+        return {"places": [place], "output": Path(args.output) if args.output else None,
+                "force_parcels": args.parcels, "force": args.force}
+
+    raw_places = config.get("places")
+    # Backward compat: an old single-place config (top-level lat/lon).
+    if not raw_places and config.get("lat") is not None and config.get("lon") is not None:
+        raw_places = [{"name": config.get("name"), "lat": config["lat"],
+                       "lon": config["lon"], "size_meters": config.get("size_meters")}]
+
+    if not raw_places:
+        print("ERROR: no places. Provide --lat/--lon or add a `places` list to config.json")
+        print("       (copy config.example.json and fill in places you like)")
         sys.exit(1)
 
-    return {
-        "name": args.name or config.get("name", "Unnamed"),
-        "lat": lat,
-        "lon": lon,
-        "size": args.size or config.get("size_meters", 1000.0),
-        "output": Path(args.output) if args.output else OUTPUT_PATH,
-        "fetch_parcels": args.parcels or config.get("fetch_parcels", False),
-        "max_plot_area": config.get("max_plot_area_m2", MAX_PLOT_AREA_M2),
-    }
+    places = []
+    for p in raw_places:
+        if p.get("lat") is None or p.get("lon") is None:
+            print(f"  skipping place without lat/lon: {p.get('name', '?')}")
+            continue
+        places.append(_place_record(
+            p.get("name"), p["lat"], p["lon"],
+            p.get("size_meters") or default_size,
+            args.parcels or default_parcels, max_plot_area))
+
+    if args.place:
+        wanted = slugify(args.place)
+        places = [p for p in places if p["slug"] == wanted]
+        if not places:
+            print(f"ERROR: no place with slug '{wanted}' in config.json")
+            sys.exit(1)
+
+    return {"places": places, "output": Path(args.output) if args.output else None,
+            "force_parcels": args.parcels, "force": args.force}
 
 
 # ---------------------------------------------------------------------------
@@ -200,6 +286,113 @@ def latlon_to_local(lat, lon, center_lat, center_lon):
     x = (lon - center_lon) * m_per_deg_lon
     z = -(lat - center_lat) * m_per_deg_lat
     return x, z
+
+
+def haversine_m(lat1, lon1, lat2, lon2):
+    """Great-circle distance in meters. Used to match places to the catalog."""
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlmb = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlmb / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+# ---------------------------------------------------------------------------
+# Localities catalog + place identity
+# ---------------------------------------------------------------------------
+
+# Polish stroke-L doesn't decompose under NFKD (unlike the accented vowels), so
+# fold it explicitly before normalization or 'Łódź' loses its first letter.
+_SLUG_PREMAP = str.maketrans({"ł": "l", "Ł": "L"})
+
+
+def slugify(name):
+    """
+    Filesystem- and URL-safe slug from a place name. Folds Polish diacritics to
+    ASCII ('Łódź' -> 'lodz'), lowercases, and joins words with hyphens. Pure.
+    """
+    folded = name.translate(_SLUG_PREMAP)
+    folded = unicodedata.normalize("NFKD", folded).encode("ascii", "ignore").decode()
+    folded = folded.lower()
+    folded = re.sub(r"[^a-z0-9]+", "-", folded).strip("-")
+    return folded or "place"
+
+
+def clean_commune(commune):
+    """
+    Split a catalog commune string into (display_name, type). The dataset stores
+    e.g. 'Pobiedziska-gmina miejsko-wiejska' -> ('Pobiedziska', 'miejsko-wiejska').
+    Returns (commune, None) when the suffix isn't present. Pure.
+    """
+    if not commune:
+        return None, None
+    marker = "-gmina "
+    idx = commune.find(marker)
+    if idx < 0:
+        return commune, None
+    return commune[:idx], commune[idx + len(marker):].strip() or None
+
+
+def load_localities(path=LOCALITIES_PATH):
+    """Load the localities catalog as a list of dicts. [] if the file is absent."""
+    if not path.exists():
+        print(f"  WARNING: localities catalog missing ({path}) — places won't be "
+              "grouped by voivodeship/gmina")
+        return []
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def nearest_locality(lat, lon, localities):
+    """
+    Nearest catalog locality to (lat, lon) and its distance in meters.
+    Returns (locality_dict, distance_m) or (None, inf) when the catalog is empty.
+    Pure (no I/O) so it is unit-tested.
+    """
+    best, best_d = None, float("inf")
+    for loc in localities:
+        d = haversine_m(lat, lon, loc["latitude"], loc["longitude"])
+        if d < best_d:
+            best, best_d = loc, d
+    return best, best_d
+
+
+def enrich_place(place, localities):
+    """
+    Resolve a config place into catalog metadata for the browse tree.
+
+    - Name match (nearest locality within GROUP_MATCH_M shares the place's name):
+      the place *is* that locality, so inherit province/commune/population/kind.
+    - Nearby only (within GROUP_MATCH_M, different name): borrow province/commune
+      for grouping; population is unknown (None) and kind defaults to 'village'.
+    - No usable match: province/commune stay None (frontend buckets as '—').
+
+    Returns a dict of metadata fields. Pure given `localities`.
+    """
+    loc, dist = nearest_locality(place["lat"], place["lon"], localities)
+    province = commune = population = None
+    kind = "village"
+    matched_name = None
+    if loc is not None and dist <= GROUP_MATCH_M:
+        province = loc.get("province")
+        commune = loc.get("commune")
+        matched_name = loc["name"]
+        if slugify(place["name"]) == slugify(loc["name"]):
+            # Same name → treat as that locality and inherit its stats.
+            population = loc.get("population") or None
+            kind = loc.get("kind", "village")
+    commune_name, commune_type = clean_commune(commune)
+    return {
+        "province": province,
+        "commune": commune,
+        "communeName": commune_name,
+        "communeType": commune_type,
+        "population": population,
+        "kind": kind,
+        "matchedLocality": matched_name,
+        "matchDistanceM": round(dist, 1) if loc is not None else None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -295,6 +488,25 @@ def barrier_kind(tags):
     return BARRIER_KINDS.get(tags.get("barrier", ""))
 
 
+def rail_state(tags):
+    """'active' | 'disused' | 'abandoned' for a railway way. Disused/abandoned
+    render rusty and overgrown. Handles both railway=disused and disused=yes
+    tagging styles."""
+    rw = tags.get("railway", "")
+    if rw in ("disused", "abandoned"):
+        return rw
+    if "abandoned:railway" in tags or tags.get("abandoned") == "yes":
+        return "abandoned"
+    if "disused:railway" in tags or tags.get("disused") == "yes":
+        return "disused"
+    return "active"
+
+
+def rail_electrified(tags):
+    """True when the line carries overhead contact wire (drives catenary later)."""
+    return tags.get("electrified", "no") not in ("no", "", "contact_line:no")
+
+
 def slippy_tile(lat, lon, zoom):
     """(lat, lon) -> slippy-map tile indices (x, y) at the given zoom."""
     n = 2 ** zoom
@@ -338,6 +550,10 @@ def parse_uldk_polygon(resp):
     Parse a ULDK GetParcelByXY response into (parcel_id, ring) where ring is a
     list of (lat, lon). Returns None on an error status or unparseable geometry.
     Expected body: "0\\nSRID=4326;POLYGON((lon lat,lon lat,...))|<id>".
+
+    Some parcels come back as MULTIPOLYGON or a polygon with holes (nested
+    parens); we take the first ring's coordinates regardless of nesting — the
+    outer boundary of the first polygon, which is the garden fence we want.
     Pure (no I/O) so it is unit-tested.
     """
     if not resp:
@@ -348,17 +564,21 @@ def parse_uldk_polygon(resp):
     parts = lines[1].split("|")
     geom = parts[0]
     parcel_id = parts[1].strip() if len(parts) > 1 and parts[1].strip() else geom
-    start = geom.find("((")
-    end = geom.find("))", start)
-    if start < 0 or end < 0:
+    # The first parenthesized run of pure coordinate text is the first ring,
+    # whether the geometry is POLYGON((...)) or MULTIPOLYGON(((...)),(...)).
+    m = re.search(r"\(([-0-9eE.,\s]+)\)", geom)
+    if not m:
         return None
     ring = []
-    for pair in geom[start + 2:end].split(","):
+    for pair in m.group(1).split(","):
         xy = pair.split()
         if len(xy) < 2:
             continue
         # WKT is "lon lat"; we store (lat, lon) to match latlon_to_local.
-        ring.append((float(xy[1]), float(xy[0])))
+        try:
+            ring.append((float(xy[1]), float(xy[0])))
+        except ValueError:
+            return None  # malformed coordinate → skip this parcel entirely
     return (parcel_id, ring) if len(ring) >= 3 else None
 
 
@@ -396,21 +616,24 @@ def fetch_building_parcels(buildings):
     """
     seen = set()
     rings = []
-    print(f"Fetching GUGiK parcels for {len(buildings)} buildings "
+    total = len(buildings)
+    print(f"Fetching GUGiK parcels for {total} buildings "
           f"(cache: {GUGIK_CACHE_DIR}) ...")
-    for b in buildings:
+    for i, b in enumerate(buildings, 1):
         coords = b["coords"]
         lat = sum(c[0] for c in coords) / len(coords)
         lon = sum(c[1] for c in coords) / len(coords)
         parsed = parse_uldk_polygon(uldk_parcel_at(lat, lon))
-        if not parsed:
-            continue
-        pid, ring = parsed
-        if pid in seen:
-            continue
-        seen.add(pid)
-        rings.append(ring)
-    print(f"  unique parcels: {len(rings)}")
+        if parsed:
+            pid, ring = parsed
+            if pid not in seen:
+                seen.add(pid)
+                rings.append(ring)
+        # In-place progress; \r keeps it on one line, only flush to stderr-like
+        # terminals. End with a newline after the loop.
+        print(f"\r  {i}/{total} buildings, {len(rings)} unique parcels ...",
+              end="", flush=True)
+    print(f"\r  unique parcels: {len(rings)}" + " " * 20)
     return rings
 
 
@@ -445,6 +668,9 @@ class WorldHandler(osmium.SimpleHandler):
         self.lamps = []        # highway=street_lamp nodes
         self.barriers = []     # barrier=fence/wall/hedge ways
         self.power_lines = []  # power=line/minor_line ways
+        self.rails = []        # railway=rail/... ways (track)
+        self.stations = []     # railway=station/halt nodes (named points)
+        self.platforms = []    # railway=platform ways/areas
 
     def node(self, n):
         tags = dict(n.tags)
@@ -454,6 +680,8 @@ class WorldHandler(osmium.SimpleHandler):
             self.trees.append((n.location.lat, n.location.lon))
         elif tags.get("highway") == "street_lamp":
             self.lamps.append((n.location.lat, n.location.lon))
+        elif tags.get("railway") in ("station", "halt"):
+            self.stations.append((n.location.lat, n.location.lon, tags))
 
     def way(self, w):
         tags = dict(w.tags)
@@ -477,6 +705,13 @@ class WorldHandler(osmium.SimpleHandler):
         if tags.get("power") in POWER_LINE_VALUES:
             self.power_lines.append({"coords": coords, "tags": tags})
             return
+        rw = tags.get("railway")
+        if rw in RAIL_WAY_VALUES:
+            self.rails.append({"coords": coords, "tags": tags})
+            return
+        if rw == "platform" or tags.get("public_transport") == "platform":
+            self.platforms.append({"coords": coords, "tags": tags})
+            return
         kind = area_kind(tags)
         if kind and len(coords) >= 3:
             self.areas[kind].append({"coords": coords, "tags": tags})
@@ -492,6 +727,7 @@ def parse_osm():
           f"  wetland: {len(handler.areas['wetland'])}")
     print(f"  waterways: {len(handler.waterways)}  trees: {len(handler.trees)}  lamps: {len(handler.lamps)}")
     print(f"  barriers: {len(handler.barriers)}  power lines: {len(handler.power_lines)}")
+    print(f"  rails: {len(handler.rails)}  stations: {len(handler.stations)}  platforms: {len(handler.platforms)}")
     return handler
 
 
@@ -680,6 +916,32 @@ def build_world(cfg, osm, heights, cols, rows, center_elev, backdrop=None, parce
         "minor": p["tags"].get("power") == "minor_line",
     } for p in osm.power_lines]
 
+    rails = [{
+        "path": to_local_path(r["coords"], lat, lon),
+        "state": rail_state(r["tags"]),
+        "electrified": rail_electrified(r["tags"]),
+        # siding/yard/spur/crossover render as a thinner service track; mainline = None.
+        "service": r["tags"].get("service"),
+    } for r in osm.rails]
+
+    def _is_area(coords, tags):
+        return tags.get("area") == "yes" or (len(coords) >= 4 and coords[0] == coords[-1])
+
+    platforms = [{
+        "path": to_local_path(p["coords"], lat, lon),
+        "area": _is_area(p["coords"], p["tags"]),
+    } for p in osm.platforms]
+
+    stations = []
+    for la, lo, tags in osm.stations:
+        x, z = latlon_to_local(la, lo, lat, lon)
+        stations.append({
+            "x": round(x, 2),
+            "z": round(z, 2),
+            "name": tags.get("name"),
+            "halt": tags.get("railway") == "halt",  # halt = minor stop, no building
+        })
+
     world = {
         "name": cfg["name"],
         "lat": lat,
@@ -703,6 +965,9 @@ def build_world(cfg, osm, heights, cols, rows, center_elev, backdrop=None, parce
         "waterways": waterways,
         "barriers": barriers,
         "powerLines": power_lines,
+        "rails": rails,
+        "stations": stations,
+        "platforms": platforms,
         "trees": [[round(x, 2), round(z, 2)] for x, z in
                   (latlon_to_local(la, lo, lat, lon) for la, lo in osm.trees)],
         "lamps": [[round(x, 2), round(z, 2)] for x, z in
@@ -725,30 +990,168 @@ def build_world(cfg, osm, heights, cols, rows, center_elev, backdrop=None, parce
 
 
 # ---------------------------------------------------------------------------
+# Per-place metadata + manifest
+# ---------------------------------------------------------------------------
+
+def build_meta(place, world, enrichment):
+    """The per-place metadata record (meta.json) and manifest entry. Carries the
+    browse-tree fields plus the two stats the UI sorts on (building count, area)."""
+    return {
+        "slug": place["slug"],
+        "name": place["name"],
+        "lat": place["lat"],
+        "lon": place["lon"],
+        "sizeMeters": place["size"],
+        "areaM2": round(place["size"] * place["size"], 1),
+        "buildingCount": len(world["buildings"]),
+        "province": enrichment["province"],
+        "commune": enrichment["commune"],
+        "communeName": enrichment["communeName"],
+        "communeType": enrichment["communeType"],
+        "population": enrichment["population"],
+        "kind": enrichment["kind"],
+    }
+
+
+def place_is_current(place):
+    """
+    True when `place` is already fully extracted on disk and still matches the
+    config — so a plain `make extract` can skip it (the "already processed"
+    case). A place counts as done when both world.json and meta.json exist and
+    the meta's center/size still match config; editing a place's lat/lon/size
+    invalidates the cached output and forces a rebuild ("something missing").
+
+    Deliberately NOT required: parcel fences (an opt-in --parcels pass that a
+    plain run would only defer again) and minimap tiles (the UMP cache may be
+    legitimately absent). Pure given the filesystem.
+    """
+    place_dir = PLACES_DIR / place["slug"]
+    world_path = place_dir / "world.json"
+    meta_path = place_dir / "meta.json"
+    if not (world_path.exists() and world_path.stat().st_size > 0 and meta_path.exists()):
+        return False
+    try:
+        with open(meta_path, encoding="utf-8") as f:
+            meta = json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return False  # corrupt/unreadable meta → treat as not done, re-extract
+    return (
+        round(meta.get("lat", float("nan")), 6) == round(place["lat"], 6)
+        and round(meta.get("lon", float("nan")), 6) == round(place["lon"], 6)
+        and round(meta.get("sizeMeters", float("nan")), 2) == round(place["size"], 2)
+    )
+
+
+def write_manifest():
+    """Rebuild manifest.json by scanning every places/<slug>/meta.json on disk,
+    so it always mirrors what's actually extracted (not just this run's places)."""
+    entries = []
+    if PLACES_DIR.exists():
+        for meta_path in sorted(PLACES_DIR.glob("*/meta.json")):
+            with open(meta_path, encoding="utf-8") as f:
+                entries.append(json.load(f))
+    entries.sort(key=lambda e: (e.get("name") or "").lower())
+    MANIFEST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(MANIFEST_PATH, "w", encoding="utf-8") as f:
+        json.dump({"places": entries}, f, ensure_ascii=False, indent=2)
+    print(f"Manifest: {len(entries)} place(s) -> {MANIFEST_PATH}")
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
-def main(argv=None):
-    cfg = load_config(argv)
-    print(f"=== OSM Explorer 2: {cfg['name']} ===")
-    print(f"Center: {cfg['lat']:.6f}, {cfg['lon']:.6f}  tile: {cfg['size']:.0f}m")
+def extract_place(place, localities, output_override=None, force_parcels=False):
+    """
+    Extract a single place to its own directory (or to output_override).
+    Returns a (slug, building_count) tuple when parcels were *deferred* (the tile
+    wanted them but exceeded PARCEL_BUILDING_LIMIT and --parcels wasn't given),
+    else None — so the caller can summarize what still needs a parcel pass.
+    """
+    enrichment = enrich_place(place, localities)
+    where = enrichment["province"] or "—"
+    gmina = enrichment["communeName"] or "—"
+    print(f"=== {place['name']}  ({where} / {gmina})  tile {place['size']:.0f}m ===")
+    print(f"Center: {place['lat']:.6f}, {place['lon']:.6f}  slug: {place['slug']}")
 
-    bbox = compute_bbox(cfg["lat"], cfg["lon"], cfg["size"] / 2)
+    bbox = compute_bbox(place["lat"], place["lon"], place["size"] / 2)
     clip_osm(bbox)
     osm = parse_osm()
-    heights, cols, rows, center_elev = sample_dem(bbox, cfg["lat"])
-    backdrop = sample_backdrop(cfg["lat"], cfg["lon"], BACKDROP_HALF_M, BACKDROP_RESOLUTION)
-    parcels = fetch_building_parcels(osm.buildings) if cfg["fetch_parcels"] else None
+    heights, cols, rows, center_elev = sample_dem(bbox, place["lat"])
+    backdrop = sample_backdrop(place["lat"], place["lon"], BACKDROP_HALF_M, BACKDROP_RESOLUTION)
 
-    world = build_world(cfg, osm, heights, cols, rows, center_elev, backdrop, parcels)
+    n_buildings = len(osm.buildings)
+    deferred = None
+    if place["fetch_parcels"] and (force_parcels or n_buildings <= PARCEL_BUILDING_LIMIT):
+        parcels = fetch_building_parcels(osm.buildings)
+    else:
+        parcels = None
+        if place["fetch_parcels"]:
+            print(f"  Parcels DEFERRED: {n_buildings} buildings > {PARCEL_BUILDING_LIMIT} limit "
+                  f"(re-run `extract_world.py --place {place['slug']} --parcels` later)")
+            deferred = (place["slug"], n_buildings)
 
-    out = cfg["output"]
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with open(out, "w") as f:
+    world = build_world(place, osm, heights, cols, rows, center_elev, backdrop, parcels)
+
+    if output_override is not None:
+        # Ad-hoc one-off: write world.json verbatim, no meta/manifest/tiles dir.
+        output_override.parent.mkdir(parents=True, exist_ok=True)
+        with open(output_override, "w") as f:
+            json.dump(world, f, separators=(",", ":"))
+        print(f"Saved: {output_override} ({output_override.stat().st_size / (1024 * 1024):.1f} MB)")
+        copy_map_tiles(bbox, output_override.parent)
+        return deferred
+
+    place_dir = PLACES_DIR / place["slug"]
+    place_dir.mkdir(parents=True, exist_ok=True)
+    world_path = place_dir / "world.json"
+    with open(world_path, "w") as f:
         json.dump(world, f, separators=(",", ":"))
-    print(f"Saved: {out} ({out.stat().st_size / (1024 * 1024):.1f} MB)")
+    print(f"Saved: {world_path} ({world_path.stat().st_size / (1024 * 1024):.1f} MB)")
 
-    copy_map_tiles(bbox, out.parent)
+    meta = build_meta(place, world, enrichment)
+    with open(place_dir / "meta.json", "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+
+    copy_map_tiles(bbox, place_dir)
+    return deferred
+
+
+def main(argv=None):
+    cfg = load_config(argv)
+    places = cfg["places"]
+    localities = load_localities()
+
+    # Skip places already extracted and unchanged in config — unless --force, or
+    # the --parcels heavy pass (which must re-run to fill in deferred tiles), or
+    # an ad-hoc --output run (one-off, written verbatim, never tracked on disk).
+    if not (cfg["force"] or cfg["force_parcels"] or cfg["output"] is not None):
+        fresh, skipped = [], []
+        for p in places:
+            (skipped if place_is_current(p) else fresh).append(p)
+        if skipped:
+            print(f"Skipping {len(skipped)} already-extracted place(s): "
+                  + ", ".join(p["slug"] for p in skipped))
+            print("  (pass --force to rebuild them, or edit a place's lat/lon/size in config)")
+        places = fresh
+
+    print(f"OSM Explorer 2: extracting {len(places)} place(s)\n")
+
+    deferred = []
+    for i, place in enumerate(places, 1):
+        print(f"--- [{i}/{len(places)}] ---")
+        d = extract_place(place, localities, cfg["output"], cfg["force_parcels"])
+        if d:
+            deferred.append(d)
+
+    if deferred:
+        print("\nParcels deferred for large tiles (run the final pass when ready):")
+        for slug, n in deferred:
+            print(f"  {slug}  ({n} buildings)")
+        print("  → extract_world.py --parcels   (all)   or   --place <slug> --parcels")
+
+    if cfg["output"] is None:
+        write_manifest()
 
 
 if __name__ == "__main__":

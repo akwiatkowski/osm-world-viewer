@@ -6,6 +6,7 @@
 
 import RAPIER from "@dimforge/rapier3d-compat";
 import * as THREE from "three";
+import { buildBackdrop } from "./backdrop";
 import { buildBuildings } from "./buildings";
 import { createComposer, type LookMode } from "./effects";
 import { buildLamps } from "./lamps";
@@ -50,6 +51,9 @@ async function init(): Promise<void> {
   // --- World construction ---------------------------------------------------
   const terrain = new Terrain(world);
   scene.add(terrain.mesh);
+
+  // Distant terrain backdrop (coarse DEM ring) — older worlds omit it.
+  if (world.backdrop) scene.add(buildBackdrop(world.backdrop, world.sizeMeters / 2));
 
   const buildings = buildBuildings(world, (x, z) => terrain.heightAt(x, z));
   scene.add(buildings.group);

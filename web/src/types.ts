@@ -45,6 +45,18 @@ export interface WaterwayData {
   width: number;
 }
 
+/** Coarse wide-area heightfield ringing the tile — the distant backdrop. */
+export interface BackdropData {
+  cols: number;
+  rows: number;
+  /** Meters per cell. */
+  resolution: number;
+  /** Meters from center to each edge (half the span). */
+  halfExtent: number;
+  /** Row-major north→south, relative to the terrain's centerElevation. */
+  heights: number[];
+}
+
 export interface WorldData {
   name: string;
   lat: number;
@@ -62,4 +74,6 @@ export interface WorldData {
   waterways: WaterwayData[];
   trees: Vec2[];
   lamps: Vec2[];
+  /** Optional coarse distant terrain (older worlds omit it). */
+  backdrop?: BackdropData;
 }

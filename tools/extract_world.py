@@ -66,6 +66,13 @@ CLIP_PBF = CACHE_DIR / "clip.osm.pbf"
 # we bilinearly oversample anyway.
 TERRAIN_RESOLUTION = 2.0
 
+# Distant backdrop: a coarse, wide DEM ring around the detailed tile so the
+# horizon reads as continuous receding land instead of a hard edge into void.
+# 3 km half-extent (6 km span) at 80 m/cell keeps it to a ~75x75 grid the GPU
+# shrugs off; the haze (aerial perspective) fades its far edge into the sky.
+BACKDROP_HALF_M = 3000.0
+BACKDROP_RESOLUTION = 80.0
+
 # Storey height used when OSM gives building:levels but not height.
 # Polish residential construction averages ~2.8 m floor-to-floor.
 METERS_PER_LEVEL = 2.8
@@ -405,6 +412,44 @@ def sample_dem(bbox, center_lat):
     return dst, cols, rows, center_elev
 
 
+def sample_backdrop(center_lat, center_lon, half_m, res_m):
+    """
+    Coarse, wide DEM grid for the distant-terrain backdrop. Same bilinear
+    reprojection as sample_dem but over a much larger bbox at low resolution.
+    Returns (heights row-major north->south, cols, rows). Flat zeros when the
+    DEM is missing or has no coverage here.
+    """
+    bbox = compute_bbox(center_lat, center_lon, half_m)
+    min_lon, min_lat, max_lon, max_lat = bbox
+    span = 2 * half_m
+    cols = max(2, int(span / res_m) + 1)
+    rows = max(2, int(span / res_m) + 1)
+    print(f"Sampling backdrop DEM onto {cols}x{rows} grid ({span:.0f}m span) ...")
+
+    if not DEM_TIF.exists():
+        print("  WARNING: DEM file missing — flat backdrop")
+        return np.zeros((rows, cols), dtype=np.float32), cols, rows
+
+    with rasterio.open(DEM_TIF) as src:
+        dlon_buf = (max_lon - min_lon) * 0.1
+        dlat_buf = (max_lat - min_lat) * 0.1
+        window = from_bounds(min_lon - dlon_buf, min_lat - dlat_buf,
+                             max_lon + dlon_buf, max_lat + dlat_buf, src.transform)
+        dem_window = src.read(1, window=window, boundless=True, fill_value=0)
+        win_transform = src.window_transform(window)
+        nodata = src.nodata if src.nodata is not None else -32768
+        dem_window = np.where(dem_window == nodata, 0.0, dem_window)
+        dst_transform = Affine.translation(min_lon, max_lat) * Affine.scale(
+            (max_lon - min_lon) / cols,
+            (min_lat - max_lat) / rows,
+        )
+        dst = np.empty((rows, cols), dtype=np.float32)
+        reproject(source=dem_window, src_transform=win_transform, src_crs=src.crs,
+                  destination=dst, dst_transform=dst_transform, dst_crs=src.crs,
+                  resampling=Resampling.bilinear)
+    return dst, cols, rows
+
+
 # ---------------------------------------------------------------------------
 # Conversion to local-space output records
 # ---------------------------------------------------------------------------
@@ -422,7 +467,7 @@ def to_local_path(coords, center_lat, center_lon):
             for x, z in (latlon_to_local(la, lo, center_lat, center_lon) for la, lo in coords)]
 
 
-def build_world(cfg, osm, heights, cols, rows, center_elev):
+def build_world(cfg, osm, heights, cols, rows, center_elev, backdrop=None):
     lat, lon = cfg["lat"], cfg["lon"]
 
     buildings = []
@@ -459,7 +504,7 @@ def build_world(cfg, osm, heights, cols, rows, center_elev):
                  (8.0 if w["tags"].get("waterway") == "river" else 2.0),
     } for w in osm.waterways]
 
-    return {
+    world = {
         "name": cfg["name"],
         "lat": lat,
         "lon": lon,
@@ -486,6 +531,20 @@ def build_world(cfg, osm, heights, cols, rows, center_elev):
                   (latlon_to_local(la, lo, lat, lon) for la, lo in osm.lamps)],
     }
 
+    if backdrop is not None:
+        bh, bcols, brows = backdrop
+        world["backdrop"] = {
+            "cols": bcols,
+            "rows": brows,
+            "resolution": BACKDROP_RESOLUTION,
+            "halfExtent": BACKDROP_HALF_M,
+            # Heights relative to the tile center elevation (same frame as the
+            # detailed terrain) so the backdrop lines up at the seam.
+            "heights": [round(float(v) - center_elev, 1) for v in bh.flatten()],
+        }
+
+    return world
+
 
 # ---------------------------------------------------------------------------
 # Main
@@ -500,8 +559,9 @@ def main(argv=None):
     clip_osm(bbox)
     osm = parse_osm()
     heights, cols, rows, center_elev = sample_dem(bbox, cfg["lat"])
+    backdrop = sample_backdrop(cfg["lat"], cfg["lon"], BACKDROP_HALF_M, BACKDROP_RESOLUTION)
 
-    world = build_world(cfg, osm, heights, cols, rows, center_elev)
+    world = build_world(cfg, osm, heights, cols, rows, center_elev, backdrop)
 
     out = cfg["output"]
     out.parent.mkdir(parents=True, exist_ok=True)

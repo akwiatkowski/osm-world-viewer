@@ -1,11 +1,16 @@
 """Unit tests for the pure helpers in extract_world.py (no I/O, no OSM data)."""
 
 import math
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from extract_world import (
+    BACKDROP_HALF_M,
+    BACKDROP_RESOLUTION,
     area_kind,
+    build_world,
     building_height,
     building_kind,
     compute_bbox,
@@ -13,6 +18,14 @@ from extract_world import (
     parse_height_m,
     road_surface,
 )
+
+
+def _empty_osm():
+    """Minimal OSM stand-in: every collection empty (build_world iterates them)."""
+    return SimpleNamespace(
+        buildings=[], roads=[], waterways=[], trees=[], lamps=[],
+        areas={"forest": [], "grass": [], "farmland": [], "water": [], "wetland": []},
+    )
 
 
 class TestCoordinates:
@@ -125,3 +138,23 @@ class TestClassification:
         assert road_surface({"highway": "residential", "surface": "gravel"}) == "gravel"
         assert road_surface({"highway": "residential"}) == "asphalt"
         assert road_surface({"highway": "primary", "surface": "asphalt"}) == "asphalt"
+
+
+class TestBackdrop:
+    CFG = {"name": "T", "lat": 52.0, "lon": 17.0, "size": 1000.0}
+
+    def test_build_world_emits_backdrop_relative_to_center(self):
+        bh = np.array([[100.0, 110.0], [120.0, 130.0]], dtype=float)
+        world = build_world(self.CFG, _empty_osm(), np.zeros((2, 2)), 2, 2, 100.0, (bh, 2, 2))
+        b = world["backdrop"]
+        assert (b["cols"], b["rows"]) == (2, 2)
+        assert b["resolution"] == BACKDROP_RESOLUTION
+        assert b["halfExtent"] == BACKDROP_HALF_M
+        assert len(b["heights"]) == 4
+        # Heights are stored relative to the tile center elevation (100 m here).
+        assert b["heights"][0] == 0.0
+        assert b["heights"][3] == 30.0
+
+    def test_backdrop_is_optional(self):
+        world = build_world(self.CFG, _empty_osm(), np.zeros((2, 2)), 2, 2, 100.0)
+        assert "backdrop" not in world

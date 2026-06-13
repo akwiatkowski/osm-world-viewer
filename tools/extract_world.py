@@ -141,11 +141,21 @@ FOREST_TAGS = {("landuse", "forest"), ("natural", "wood")}
 # Landuse/natural values treated as open grass (denser grass tufts, meadow tint).
 GRASS_TAGS = {
     ("landuse", "meadow"), ("landuse", "grass"), ("landuse", "village_green"),
-    ("natural", "grassland"), ("natural", "scrub"), ("leisure", "park"),
+    ("natural", "grassland"), ("leisure", "park"),
 }
 
+# Mown lawns vs wild meadow — drives short striped grass vs tall flowery grass.
+# A grass polygon is a "lawn" if any of these tags is present, else "meadow".
+LAWN_TAGS = {("leisure", "park"), ("landuse", "village_green")}
+
 # Farmland gets its own tint (plowed-field brown/yellow mix).
-FARMLAND_TAGS = {("landuse", "farmland"), ("landuse", "orchard"), ("landuse", "vineyard")}
+FARMLAND_TAGS = {("landuse", "farmland")}
+
+# Scrub (low bushes), orchards (grid fruit trees) and vineyards (trellis rows)
+# each get their own renderer treatment instead of being lumped into grass/farmland.
+SCRUB_TAGS = {("natural", "scrub")}
+ORCHARD_TAGS = {("landuse", "orchard")}
+VINEYARD_TAGS = {("landuse", "vineyard")}
 
 # barrier=* values we render as line barriers, and a default height (m) each.
 # Polish property boundaries: masonry walls (mur) ~1.8 m, fences (płot) ~1.5 m,
@@ -466,10 +476,17 @@ def road_surface(tags):
 
 
 def area_kind(tags):
-    """Classify a closed way into forest / grass / farmland / water / None."""
+    """Classify a closed way into forest / grass / scrub / orchard / vineyard /
+    farmland / water / wetland / None."""
     items = set(tags.items())
     if items & FOREST_TAGS:
         return "forest"
+    if items & SCRUB_TAGS:
+        return "scrub"
+    if items & ORCHARD_TAGS:
+        return "orchard"
+    if items & VINEYARD_TAGS:
+        return "vineyard"
     if items & GRASS_TAGS:
         return "grass"
     if items & FARMLAND_TAGS:
@@ -481,6 +498,11 @@ def area_kind(tags):
     if tags.get("natural") == "wetland":
         return "wetland"
     return None
+
+
+def grass_subkind(tags):
+    """'lawn' (mown park/green) or 'meadow' (wild) — drives grass length + stripes."""
+    return "lawn" if set(tags.items()) & LAWN_TAGS else "meadow"
 
 
 def barrier_kind(tags):
@@ -662,7 +684,8 @@ class WorldHandler(osmium.SimpleHandler):
         super().__init__()
         self.buildings = []
         self.roads = []
-        self.areas = {"forest": [], "grass": [], "farmland": [], "water": [], "wetland": []}
+        self.areas = {"forest": [], "grass": [], "farmland": [], "water": [], "wetland": [],
+                      "scrub": [], "orchard": [], "vineyard": []}
         self.waterways = []
         self.trees = []        # individual natural=tree nodes
         self.lamps = []        # highway=street_lamp nodes
@@ -725,6 +748,8 @@ def parse_osm():
     print(f"  forest: {len(handler.areas['forest'])}  grass: {len(handler.areas['grass'])}"
           f"  farmland: {len(handler.areas['farmland'])}  water: {len(handler.areas['water'])}"
           f"  wetland: {len(handler.areas['wetland'])}")
+    print(f"  scrub: {len(handler.areas['scrub'])}  orchard: {len(handler.areas['orchard'])}"
+          f"  vineyard: {len(handler.areas['vineyard'])}")
     print(f"  waterways: {len(handler.waterways)}  trees: {len(handler.trees)}  lamps: {len(handler.lamps)}")
     print(f"  barriers: {len(handler.barriers)}  power lines: {len(handler.power_lines)}")
     print(f"  rails: {len(handler.rails)}  stations: {len(handler.stations)}  platforms: {len(handler.platforms)}")
@@ -959,6 +984,11 @@ def build_world(cfg, osm, heights, cols, rows, center_elev, backdrop=None, parce
         "roads": roads,
         "forests": rings("forest"),
         "grass": rings("grass"),
+        # Per-grass-polygon subkind (lawn|meadow), index-aligned with "grass".
+        "grassKinds": [grass_subkind(a["tags"]) for a in osm.areas["grass"]],
+        "scrub": rings("scrub"),
+        "orchards": rings("orchard"),
+        "vineyards": rings("vineyard"),
         "farmland": rings("farmland"),
         "water": rings("water"),
         "wetlands": rings("wetland"),

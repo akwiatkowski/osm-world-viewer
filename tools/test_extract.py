@@ -39,7 +39,8 @@ def _empty_osm():
     return SimpleNamespace(
         buildings=[], roads=[], waterways=[], trees=[], lamps=[],
         barriers=[], power_lines=[], rails=[], stations=[], platforms=[],
-        areas={"forest": [], "grass": [], "farmland": [], "water": [], "wetland": []},
+        areas={"forest": [], "grass": [], "farmland": [], "water": [], "wetland": [],
+               "scrub": [], "orchard": [], "vineyard": []},
     )
 
 
@@ -142,11 +143,29 @@ class TestClassification:
             ({"natural": "water"}, "water"),
             ({"natural": "wetland"}, "wetland"),
             ({"natural": "wetland", "wetland": "reedbed"}, "wetland"),
+            # Scrub / orchard / vineyard split out of grass+farmland.
+            ({"natural": "scrub"}, "scrub"),
+            ({"landuse": "orchard"}, "orchard"),
+            ({"landuse": "vineyard"}, "vineyard"),
             ({"landuse": "residential"}, None),
         ],
     )
     def test_area_kinds(self, tags, expected):
         assert area_kind(tags) == expected
+
+    @pytest.mark.parametrize(
+        "tags,expected",
+        [
+            ({"leisure": "park"}, "lawn"),
+            ({"landuse": "village_green"}, "lawn"),
+            ({"landuse": "meadow"}, "meadow"),
+            ({"natural": "grassland"}, "meadow"),
+            ({"landuse": "grass"}, "meadow"),
+        ],
+    )
+    def test_grass_subkind(self, tags, expected):
+        from extract_world import grass_subkind
+        assert grass_subkind(tags) == expected
 
     def test_road_surface(self):
         assert road_surface({"highway": "track"}) == "gravel"
@@ -200,6 +219,23 @@ class TestBarriersAndPower:
         world = build_world(self.CFG, _empty_osm(), np.zeros((2, 2)), 2, 2, 0.0)
         assert world["barriers"] == []
         assert world["powerLines"] == []
+        # Flora kinds present and empty for an empty world.
+        assert world["scrub"] == [] and world["orchards"] == [] and world["vineyards"] == []
+        assert world["grassKinds"] == []
+
+    def test_flora_areas_split_and_grasskinds_aligned(self):
+        osm = _empty_osm()
+        sq = [(52.0, 17.0), (52.0, 17.001), (52.001, 17.001), (52.0, 17.0)]
+        osm.areas["scrub"] = [{"coords": sq, "tags": {"natural": "scrub"}}]
+        osm.areas["orchard"] = [{"coords": sq, "tags": {"landuse": "orchard"}}]
+        osm.areas["vineyard"] = [{"coords": sq, "tags": {"landuse": "vineyard"}}]
+        osm.areas["grass"] = [
+            {"coords": sq, "tags": {"leisure": "park"}},       # lawn
+            {"coords": sq, "tags": {"landuse": "meadow"}},     # meadow
+        ]
+        world = build_world(self.CFG, osm, np.zeros((2, 2)), 2, 2, 0.0)
+        assert len(world["scrub"]) == 1 and len(world["orchards"]) == 1 and len(world["vineyards"]) == 1
+        assert world["grassKinds"] == ["lawn", "meadow"]
 
     def test_small_parcel_becomes_fence_barrier(self):
         # A small plot (~300 m²) under the default 2000 m² cap → a fence barrier.

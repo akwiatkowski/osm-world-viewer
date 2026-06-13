@@ -107,6 +107,14 @@ export interface WorldData {
   roads: RoadData[];
   forests: Vec2[][];
   grass: Vec2[][];
+  /** Per-grass-polygon subkind, index-aligned with `grass` (older worlds omit it). */
+  grassKinds?: ("meadow" | "lawn")[];
+  /** natural=scrub polygons — low bushes (older worlds omit it). */
+  scrub?: Vec2[][];
+  /** landuse=orchard polygons — grid fruit trees (older worlds omit it). */
+  orchards?: Vec2[][];
+  /** landuse=vineyard polygons — trellis vine rows (older worlds omit it). */
+  vineyards?: Vec2[][];
   farmland: Vec2[][];
   water: Vec2[][];
   /** natural=wetland (reedbed/marsh/swamp) polygons — dense reed placement. */

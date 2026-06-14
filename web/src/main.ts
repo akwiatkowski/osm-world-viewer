@@ -24,6 +24,7 @@ import { Minimap } from "./minimap";
 import { buildStaticColliders, Player } from "./player";
 import { buildReeds } from "./reeds";
 import { buildRoads } from "./roads";
+import { buildTraffic } from "./traffic";
 import { ControlPanel } from "./controls";
 import { loadManifest, resolveSlug, tileBase, worldUrl } from "./places";
 import { SEASONS, seasonForDay, type Seasonal } from "./season";
@@ -203,6 +204,10 @@ async function init(): Promise<void> {
   const lamps = buildLamps(world, heightAt, dayNight);
   scene.add(lamps.group);
 
+  // Moving traffic: trains/buses/bikes with night headlights + emissive glow.
+  const traffic = buildTraffic(world, heightAt, dayNight);
+  scene.add(traffic.group);
+
   const weather = new Weather(scene);
 
   // Shared wind: one direction + strength driving foliage sway, cloud/mist
@@ -307,6 +312,9 @@ async function init(): Promise<void> {
       case "KeyL":
         labels.setVisible(!labels.isVisible());
         break;
+      case "KeyV":
+        traffic.setEnabled(!traffic.isEnabled());
+        break;
       case "Digit1": hours = 7; break;
       case "Digit2": hours = 12; break;
       case "Digit3": hours = 18.5; break;
@@ -344,6 +352,7 @@ async function init(): Promise<void> {
     windDirDeg: THREE.MathUtils.radToDeg(wind.direction),
     powerLines: power.group.visible,
     borders: true,
+    traffic: traffic.isEnabled(),
     quality: { dpr: renderer.getPixelRatio(), ao: true, bloom: 0.55, mist: true, cloudShadows: true, shadow: 4096, fogScale: 1, adaptive: false },
     setHours: (h) => { hours = h; },
     setDayOfYear: (d) => { applyDay(d); },
@@ -354,6 +363,7 @@ async function init(): Promise<void> {
     setLabels: (b) => { labels.setVisible(b); },
     setPowerLines: (b) => { power.group.visible = b; },
     setBorders: (b) => { fences.setBordersVisible(b); },
+    setTraffic: (b) => { traffic.setEnabled(b); },
     setWindDirDeg: (deg) => wind.setDirection(THREE.MathUtils.degToRad(deg)),
     setWindBase: (v) => wind.setBase(v),
     setFogScale: (v) => { dayNight.fogScale = v; },
@@ -416,8 +426,18 @@ async function init(): Promise<void> {
     // references the resources.
     if (!frameInFlight && !capturing) {
       if (pendingGpuOps.length > 0) {
-        for (const op of pendingGpuOps) op();
-        pendingGpuOps.length = 0;
+        // Drain ATOMICALLY (splice clears first) and isolate failures: a throwing
+        // op must never wedge the queue into re-running it every frame. (e.g. a
+        // window resize that lands before the post chain's first render makes
+        // bloom.setSize throw — harmless; the chain sizes itself on first render.)
+        const ops = pendingGpuOps.splice(0);
+        for (const op of ops) {
+          try {
+            op();
+          } catch (e) {
+            console.error("deferred GPU op failed:", e);
+          }
+        }
       }
       // Render-still capture (panel button): pause the loop's rendering while it
       // resizes + renders + downloads, then restores.
@@ -461,6 +481,7 @@ async function init(): Promise<void> {
     const cloudShadowStrength = cloudShadows ? dayNight.dayFactor * (1 - weather.overcast) * 0.22 : 0;
     terrain.setCloudShadow(cloudShadowStrength, dayNight.cloudDrift);
     lamps.update(player.position, dayNight.nightFactor);
+    traffic.update(dt, player.position, dayNight.nightFactor);
     weather.update(dt, elapsed, camera.position, wind.dir, wind.strength);
     vegetation.update(elapsed, camera.position);
     vegetation.setWind(wind.dir, wind.strength);

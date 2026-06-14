@@ -102,8 +102,16 @@ export function createPost(renderer: WebGPURenderer, scene: THREE.Scene, camera:
       bloomPass.strength.value = intensity;
     },
     setSize(width: number, height: number) {
-      bloomPass.setSize(width, height);
-      aoNode.setSize(width, height);
+      // The post nodes' setSize touches per-pass buffers (bloom's per-mip blur
+      // materials, the AO targets) that only exist AFTER the chain's first render
+      // builds them via setup(). A resize that lands before then throws — guard
+      // it as a safe no-op; the chain sizes itself to the renderer on first render.
+      try {
+        bloomPass.setSize(width, height);
+        aoNode.setSize(width, height);
+      } catch {
+        /* post chain not built yet (pre-first-render) — size applied on first render */
+      }
     },
   };
 }

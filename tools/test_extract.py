@@ -19,6 +19,7 @@ from extract_world import (
     building_kind,
     clean_commune,
     compute_bbox,
+    dedup_points_to_grid,
     enrich_place,
     haversine_m,
     latlon_to_local,
@@ -167,6 +168,15 @@ class TestClassification:
         from extract_world import grass_subkind
         assert grass_subkind(tags) == expected
 
+    def test_dedup_points_to_grid(self):
+        # Two points within one cell collapse to the first; a far one survives.
+        cell = 0.001
+        pts = [(52.0000, 17.0000), (52.0003, 17.0002), (52.0050, 17.0050)]
+        kept = dedup_points_to_grid(pts, cell)
+        assert kept == [(52.0000, 17.0000), (52.0050, 17.0050)]
+        # Order-preserving, and identical points dedupe.
+        assert dedup_points_to_grid([(1.0, 1.0), (1.0, 1.0)], cell) == [(1.0, 1.0)]
+
     def test_road_surface(self):
         assert road_surface({"highway": "track"}) == "gravel"
         assert road_surface({"highway": "residential", "surface": "gravel"}) == "gravel"
@@ -236,6 +246,15 @@ class TestBarriersAndPower:
         world = build_world(self.CFG, osm, np.zeros((2, 2)), 2, 2, 0.0)
         assert len(world["scrub"]) == 1 and len(world["orchards"]) == 1 and len(world["vineyards"]) == 1
         assert world["grassKinds"] == ["lawn", "meadow"]
+
+    def test_build_world_tolerates_areas_missing_optional_keys(self):
+        # A hand-built osm whose areas dict omits "grass" (and others) must not
+        # crash — emission reads osm.areas.get(kind, []), never []-indexes.
+        osm = _empty_osm()
+        osm.areas = {"forest": [], "water": []}  # deliberately sparse
+        world = build_world(self.CFG, osm, np.zeros((2, 2)), 2, 2, 0.0)
+        assert world["grassKinds"] == [] and world["forestLeaf"] == []
+        assert world["scrub"] == [] and world["grass"] == []
 
     def test_small_parcel_becomes_fence_barrier(self):
         # A small plot (~300 m²) under the default 2000 m² cap → a fence barrier.

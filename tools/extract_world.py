@@ -493,22 +493,25 @@ def road_surface(tags):
     return "asphalt"
 
 
+# Ordered (tag-set → kind): first match wins. Order matters — scrub/orchard/
+# vineyard are checked before grass/farmland so they split out of the lump.
+_AREA_TAGSETS = (
+    (FOREST_TAGS, "forest"),
+    (SCRUB_TAGS, "scrub"),
+    (ORCHARD_TAGS, "orchard"),
+    (VINEYARD_TAGS, "vineyard"),
+    (GRASS_TAGS, "grass"),
+    (FARMLAND_TAGS, "farmland"),
+)
+
+
 def area_kind(tags):
     """Classify a closed way into forest / grass / scrub / orchard / vineyard /
-    farmland / water / wetland / None."""
+    farmland / water / wetland / cemetery / None."""
     items = set(tags.items())
-    if items & FOREST_TAGS:
-        return "forest"
-    if items & SCRUB_TAGS:
-        return "scrub"
-    if items & ORCHARD_TAGS:
-        return "orchard"
-    if items & VINEYARD_TAGS:
-        return "vineyard"
-    if items & GRASS_TAGS:
-        return "grass"
-    if items & FARMLAND_TAGS:
-        return "farmland"
+    for tagset, kind in _AREA_TAGSETS:
+        if items & tagset:
+            return kind
     if tags.get("natural") == "water" or tags.get("landuse") in ("reservoir", "basin"):
         return "water"
     # Marsh/reedbed/swamp — where mappers actually marked reed beds. Drives
@@ -665,31 +668,55 @@ def uldk_parcel_at(lat, lon):
     return text
 
 
+# Buildings in one plot share a parcel, so querying every building centroid
+# wastes ULDK requests (the slow, network-bound cold path). Collapse centroids
+# to a coarse grid first — one query per occupied ~8 m cell — trading a rare edge
+# case (two distinct small parcels in one cell → only one queried) for far fewer
+# requests on town tiles. Parcels-with-buildings are garden plots, comfortably
+# larger than the cell. ~0.00008° ≈ 8.9 m lat / 5.5 m lon at 52°N.
+GUGIK_DEDUP_CELL_DEG = 0.00008
+
+
+def dedup_points_to_grid(points, cell):
+    """Keep the first point seen per `cell`-sized grid square. `points` is an
+    iterable of (lat, lon); returns the kept list (order-preserving)."""
+    seen = set()
+    kept = []
+    for lat, lon in points:
+        key = (round(lat / cell), round(lon / cell))
+        if key not in seen:
+            seen.add(key)
+            kept.append((lat, lon))
+    return kept
+
+
 def fetch_building_parcels(buildings):
     """
-    For each building, look up the cadastral parcel under its centroid and
-    return the unique parcels (deduped by id) as rings of (lat, lon). These
-    become the real garden-plot boundaries. Misses (water/road centroids,
-    unmapped parcels) are silently skipped.
+    Look up the cadastral parcel under each building's plot and return the unique
+    parcels (deduped by id) as rings of (lat, lon) — the real garden-plot
+    boundaries. Building centroids are grid-deduped first to cut request count.
+    Misses (water/road centroids, unmapped parcels) are silently skipped.
     """
+    centroids = [
+        (sum(c[0] for c in b["coords"]) / len(b["coords"]),
+         sum(c[1] for c in b["coords"]) / len(b["coords"]))
+        for b in buildings
+    ]
+    points = dedup_points_to_grid(centroids, GUGIK_DEDUP_CELL_DEG)
     seen = set()
     rings = []
-    total = len(buildings)
-    print(f"Fetching GUGiK parcels for {total} buildings "
-          f"(cache: {GUGIK_CACHE_DIR}) ...")
-    for i, b in enumerate(buildings, 1):
-        coords = b["coords"]
-        lat = sum(c[0] for c in coords) / len(coords)
-        lon = sum(c[1] for c in coords) / len(coords)
+    total = len(points)
+    print(f"Fetching GUGiK parcels for {len(buildings)} buildings "
+          f"→ {total} grid points (cache: {GUGIK_CACHE_DIR}) ...")
+    for i, (lat, lon) in enumerate(points, 1):
         parsed = parse_uldk_polygon(uldk_parcel_at(lat, lon))
         if parsed:
             pid, ring = parsed
             if pid not in seen:
                 seen.add(pid)
                 rings.append(ring)
-        # In-place progress; \r keeps it on one line, only flush to stderr-like
-        # terminals. End with a newline after the loop.
-        print(f"\r  {i}/{total} buildings, {len(rings)} unique parcels ...",
+        # In-place progress; \r keeps it on one line. Newline after the loop.
+        print(f"\r  {i}/{total} points, {len(rings)} unique parcels ...",
               end="", flush=True)
     print(f"\r  unique parcels: {len(rings)}" + " " * 20)
     return rings
@@ -706,9 +733,14 @@ def clip_osm(bbox):
     cmd = ["osmium", "extract", "--bbox", bbox_str, "--overwrite",
            str(OSM_PBF), "-o", str(CLIP_PBF)]
     print(f"Clipping OSM to bbox {bbox_str} ...")
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        print("ERROR: `osmium` not found on PATH — install osmium-tool "
+              "(brew install osmium-tool).", file=sys.stderr)
+        sys.exit(1)
     if result.returncode != 0:
-        print(f"osmium extract failed:\n{result.stderr}")
+        print(f"osmium extract failed:\n{result.stderr}", file=sys.stderr)
         sys.exit(1)
     print(f"  clip: {CLIP_PBF.stat().st_size / 1024:.0f} KB")
 
@@ -805,9 +837,40 @@ def parse_osm():
 # DEM sampling (straight from v1, minus the mesh building)
 # ---------------------------------------------------------------------------
 
+def _resample_dem(bbox, cols, rows, margin):
+    """Bilinearly reproject the SRTM GeoTIFF onto a regular cols×rows grid over
+    `bbox` (min_lon, min_lat, max_lon, max_lat). `margin` is the fractional bbox
+    expansion of the read window — bilinear needs neighbours beyond the exact
+    bbox or edge pixels smear (v1 lesson). Returns the float32 grid (row-major
+    north→south), or None when the DEM file is missing."""
+    if not DEM_TIF.exists():
+        return None
+    min_lon, min_lat, max_lon, max_lat = bbox
+    with rasterio.open(DEM_TIF) as src:
+        dlon_buf = (max_lon - min_lon) * margin
+        dlat_buf = (max_lat - min_lat) * margin
+        window = from_bounds(min_lon - dlon_buf, min_lat - dlat_buf,
+                             max_lon + dlon_buf, max_lat + dlat_buf, src.transform)
+        dem_window = src.read(1, window=window, boundless=True, fill_value=0)
+        win_transform = src.window_transform(window)
+        # Mask voids BEFORE bilinear reprojection — afterwards nodata has blended
+        # into neighbours and -32768 spikes poison the terrain.
+        nodata = src.nodata if src.nodata is not None else -32768
+        dem_window = np.where(dem_window == nodata, 0.0, dem_window)
+        dst_transform = Affine.translation(min_lon, max_lat) * Affine.scale(
+            (max_lon - min_lon) / cols,
+            (min_lat - max_lat) / rows,  # negative scale: rows advance south
+        )
+        dst = np.empty((rows, cols), dtype=np.float32)
+        reproject(source=dem_window, src_transform=win_transform, src_crs=src.crs,
+                  destination=dst, dst_transform=dst_transform, dst_crs=src.crs,
+                  resampling=Resampling.bilinear)
+    return dst
+
+
 def sample_dem(bbox, center_lat):
     """
-    Resample the SRTM GeoTIFF onto a regular local grid.
+    Resample the SRTM GeoTIFF onto the fine local terrain grid.
     Returns (heights row-major north->south, cols, rows, center_elevation).
     Falls back to a flat grid when the DEM has no coverage here.
     """
@@ -818,34 +881,10 @@ def sample_dem(bbox, center_lat):
     rows = max(2, int(height_m / TERRAIN_RESOLUTION) + 1)
     print(f"Sampling DEM onto {cols}x{rows} grid ({width_m:.0f}m x {height_m:.0f}m) ...")
 
-    if not DEM_TIF.exists():
+    dst = _resample_dem(bbox, cols, rows, 0.2)
+    if dst is None:
         print("  WARNING: DEM file missing — flat terrain")
         return np.zeros((rows, cols), dtype=np.float32), cols, rows, 0.0
-
-    with rasterio.open(DEM_TIF) as src:
-        # Read with 20% margin: bilinear reprojection needs neighbors beyond
-        # the exact bbox or edge pixels smear (v1 lesson).
-        dlon_buf = (max_lon - min_lon) * 0.2
-        dlat_buf = (max_lat - min_lat) * 0.2
-        window = from_bounds(min_lon - dlon_buf, min_lat - dlat_buf,
-                             max_lon + dlon_buf, max_lat + dlat_buf, src.transform)
-        dem_window = src.read(1, window=window, boundless=True, fill_value=0)
-        win_transform = src.window_transform(window)
-
-        # Mask voids BEFORE bilinear reprojection — afterwards nodata has
-        # blended into neighbors and -32768 spikes poison the terrain.
-        nodata = src.nodata if src.nodata is not None else -32768
-        dem_window = np.where(dem_window == nodata, 0.0, dem_window)
-
-        dst_transform = Affine.translation(min_lon, max_lat) * Affine.scale(
-            (max_lon - min_lon) / cols,
-            (min_lat - max_lat) / rows,  # negative scale: rows advance south
-        )
-        dst = np.empty((rows, cols), dtype=np.float32)
-        reproject(source=dem_window, src_transform=win_transform, src_crs=src.crs,
-                  destination=dst, dst_transform=dst_transform, dst_crs=src.crs,
-                  resampling=Resampling.bilinear)
-
     if not np.any(dst):
         print("  WARNING: no DEM coverage at this location — flat terrain")
     center_elev = float(dst[rows // 2, cols // 2])
@@ -856,39 +895,20 @@ def sample_dem(bbox, center_lat):
 
 def sample_backdrop(center_lat, center_lon, half_m, res_m):
     """
-    Coarse, wide DEM grid for the distant-terrain backdrop. Same bilinear
-    reprojection as sample_dem but over a much larger bbox at low resolution.
+    Coarse, wide DEM grid for the distant-terrain backdrop — same reprojection
+    as sample_dem over a much larger bbox at low resolution.
     Returns (heights row-major north->south, cols, rows). Flat zeros when the
-    DEM is missing or has no coverage here.
+    DEM is missing.
     """
     bbox = compute_bbox(center_lat, center_lon, half_m)
-    min_lon, min_lat, max_lon, max_lat = bbox
     span = 2 * half_m
-    cols = max(2, int(span / res_m) + 1)
-    rows = max(2, int(span / res_m) + 1)
+    cols = rows = max(2, int(span / res_m) + 1)
     print(f"Sampling backdrop DEM onto {cols}x{rows} grid ({span:.0f}m span) ...")
 
-    if not DEM_TIF.exists():
+    dst = _resample_dem(bbox, cols, rows, 0.1)
+    if dst is None:
         print("  WARNING: DEM file missing — flat backdrop")
         return np.zeros((rows, cols), dtype=np.float32), cols, rows
-
-    with rasterio.open(DEM_TIF) as src:
-        dlon_buf = (max_lon - min_lon) * 0.1
-        dlat_buf = (max_lat - min_lat) * 0.1
-        window = from_bounds(min_lon - dlon_buf, min_lat - dlat_buf,
-                             max_lon + dlon_buf, max_lat + dlat_buf, src.transform)
-        dem_window = src.read(1, window=window, boundless=True, fill_value=0)
-        win_transform = src.window_transform(window)
-        nodata = src.nodata if src.nodata is not None else -32768
-        dem_window = np.where(dem_window == nodata, 0.0, dem_window)
-        dst_transform = Affine.translation(min_lon, max_lat) * Affine.scale(
-            (max_lon - min_lon) / cols,
-            (min_lat - max_lat) / rows,
-        )
-        dst = np.empty((rows, cols), dtype=np.float32)
-        reproject(source=dem_window, src_transform=win_transform, src_crs=src.crs,
-                  destination=dst, dst_transform=dst_transform, dst_crs=src.crs,
-                  resampling=Resampling.bilinear)
     return dst, cols, rows
 
 
@@ -1038,7 +1058,7 @@ def build_world(cfg, osm, heights, cols, rows, center_elev, backdrop=None, parce
         "forestLeaf": [forest_leaf(a["tags"]) for a in osm.areas.get("forest", [])],
         "grass": rings("grass"),
         # Per-grass-polygon subkind (lawn|meadow), index-aligned with "grass".
-        "grassKinds": [grass_subkind(a["tags"]) for a in osm.areas["grass"]],
+        "grassKinds": [grass_subkind(a["tags"]) for a in osm.areas.get("grass", [])],
         "scrub": rings("scrub"),
         "orchards": rings("orchard"),
         "vineyards": rings("vineyard"),

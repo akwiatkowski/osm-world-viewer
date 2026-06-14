@@ -495,7 +495,7 @@ export class ControlPanel {
   private injectStyle(): void {
     const style = document.createElement("style");
     style.textContent = `
-      #panel { position: fixed; top: 0; right: 0; width: 300px; max-height: 100vh;
+      #panel { position: fixed; top: 0; right: 0; width: 420px; max-height: 100vh;
                overflow-y: auto; z-index: 20; box-sizing: border-box;
                padding: 12px 14px 20px; color: #e8eef6;
                font: 12px/1.5 ui-monospace, Menlo, monospace;

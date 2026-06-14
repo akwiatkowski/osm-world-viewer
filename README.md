@@ -43,7 +43,7 @@ with `?place=<slug>` (or the raw `?place=<cell>`).
 | P, `[` `]` | pause time, halve/double time speed |
 | 1–4 | jump to morning / noon / dusk / night |
 | N | cycle season — sun path, foliage, snow & pond ice (summer → autumn → winter → spring) |
-| M | minimap zoom (close → mid → far → hidden) |
+| M | show/hide the panel map |
 
 Debug URL params: `?x=…&z=…&yaw=…&hours=…&weather=rain`.
 

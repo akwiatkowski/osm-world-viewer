@@ -20,13 +20,13 @@ import { buildLabels } from "./labels";
 import { buildLamps } from "./lamps";
 import { buildPowerLines } from "./power";
 import { buildRails } from "./rails";
-import { Minimap } from "./minimap";
+import { SchematicMap } from "./schematicMap";
 import { buildStaticColliders, Player } from "./player";
 import { buildReeds } from "./reeds";
 import { buildRoads } from "./roads";
 import { buildTraffic } from "./traffic";
 import { ControlPanel } from "./controls";
-import { loadManifest, loadWorld, resolvePlace, tileBase } from "./places";
+import { loadManifest, loadWorld, resolvePlace } from "./places";
 import { SEASONS, seasonForDay, type Seasonal } from "./season";
 import { DayNight } from "./sky";
 import { Terrain } from "./terrain";
@@ -383,11 +383,11 @@ async function init(): Promise<void> {
       else canvas.requestPointerLock?.();
     },
   });
-  // Minimap is folded into the panel (rendered only while it's open). Clicking
-  // it teleports: clamp to the tile (terrain collider only covers it) and snap
-  // to the ground, keeping the current facing.
+  // Whole-tile schematic map, folded into the panel (rendered only while it's
+  // open). Clicking it teleports: clamp to the tile (terrain collider only
+  // covers it) and snap to the ground, keeping the current facing.
   const teleHalf = world.sizeMeters / 2;
-  const minimap = new Minimap(world.lat, world.lon, panel.minimapContainer(), tileBase(place.cell), (x, z) => {
+  const minimap = new SchematicMap(world, panel.minimapContainer(), (x, z) => {
     const cx = THREE.MathUtils.clamp(x, -teleHalf, teleHalf);
     const cz = THREE.MathUtils.clamp(z, -teleHalf, teleHalf);
     player.teleport(new THREE.Vector3(cx, terrain.heightAt(cx, cz) + 1.5, cz));

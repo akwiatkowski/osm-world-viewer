@@ -29,7 +29,11 @@ import {
   type Route,
   type RouteSource,
 } from "./routegraph";
-import { makeRng } from "./geometry";
+import { dampAngle, makeRng } from "./geometry";
+
+/** Heading-damping responsiveness — how fast a vehicle swings to face its
+ *  travel direction. Lower = lazier, longer lean through a corner. */
+const YAW_LAMBDA = 4;
 
 type HeightFn = (x: number, z: number) => number;
 
@@ -286,10 +290,18 @@ export function buildTraffic(world: WorldData, heightAt: HeightFn, dayNight: Day
   // Scratch list of headlight candidates, reused each frame (no per-frame alloc).
   const candidates: { x: number; y: number; z: number; d: number }[] = [];
 
-  const place = (obj: THREE.Object3D, x: number, z: number, dirX: number, dirZ: number, lift: number): void => {
+  const place = (obj: THREE.Object3D, x: number, z: number, dirX: number, dirZ: number, lift: number, dt: number): void => {
     obj.position.set(x, heightAt(x, z) + lift, z);
-    // Mesh is modelled along +Z; this yaw turns +Z to face (dirX, dirZ).
-    obj.rotation.y = Math.atan2(dirX, dirZ);
+    // Mesh is modelled along +Z; this yaw turns +Z to face (dirX, dirZ). Ease
+    // toward it (don't snap) so turns read as a gradual lean. A freshly (re)spawned
+    // car has no meaningful prior heading, so it snaps on its first placement.
+    const target = Math.atan2(dirX, dirZ);
+    if (obj.userData.yawInit) {
+      obj.rotation.y = dampAngle(obj.rotation.y, target, YAW_LAMBDA, dt);
+    } else {
+      obj.rotation.y = target;
+      obj.userData.yawInit = true;
+    }
   };
 
   const update = (dt: number, playerPos: THREE.Vector3, nightFactor: number): void => {
@@ -309,7 +321,7 @@ export function buildTraffic(world: WorldData, heightAt: HeightFn, dayNight: Day
       if (!agent.route || (!agent.route.loop && sampleRoute(agent.route, tHead) === null)) {
         agent.route = agent.source.nextRoute(agent.kind, tHead);
         if (!agent.route) {
-          for (const car of agent.cars) car.visible = false;
+          for (const car of agent.cars) { car.visible = false; car.userData.yawInit = false; }
           continue;
         }
       }
@@ -321,10 +333,11 @@ export function buildTraffic(world: WorldData, heightAt: HeightFn, dayNight: Day
         const car = agent.cars[c];
         if (!pose) {
           car.visible = false;
+          car.userData.yawInit = false;
           continue;
         }
         car.visible = true;
-        place(car, pose.x, pose.z, pose.dirX, pose.dirZ, agent.lift);
+        place(car, pose.x, pose.z, pose.dirX, pose.dirZ, agent.lift, dt);
         if (c === 0) leadPose = pose;
       }
 

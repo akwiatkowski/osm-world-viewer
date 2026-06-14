@@ -12,6 +12,10 @@
  */
 
 import * as THREE from "three";
+import { dampAngle, smoothPath } from "./geometry";
+
+/** Heading-damping responsiveness for buses (matches traffic.ts feel). */
+const YAW_LAMBDA = 4;
 
 /** Served from web/public/transit.json (symlink to the microsim output). */
 const TRANSIT_URL = "transit.json";
@@ -40,6 +44,9 @@ interface Route {
   departures: number[];
   roundTripMin: number;
   mesh: THREE.InstancedMesh;
+  /** Per-departure eased heading + whether it's been seeded (so spawns snap). */
+  yaw: Float64Array;
+  yawInit: Uint8Array;
 }
 
 export interface TransitOverlay {
@@ -117,8 +124,9 @@ export async function loadTransit(
     const lineGeo = new THREE.BufferGeometry().setFromPoints(linePts);
     group.add(new THREE.Line(lineGeo, new THREE.LineBasicMaterial({ color: col })));
 
-    // Cumulative arc lengths along the polyline.
-    const pts = r.polyline;
+    // Round the road-following polyline into a smooth curve, then take its
+    // cumulative arc lengths so buses glide along the curve, not the corners.
+    const pts = smoothPath(r.polyline, 6) as [number, number][];
     const cum = [0];
     for (let i = 1; i < pts.length; i++) {
       const dx = pts[i][0] - pts[i - 1][0];
@@ -134,7 +142,12 @@ export async function loadTransit(
     mesh.frustumCulled = false; // count changes each frame; skip stale-bounds culling
     group.add(mesh);
 
-    return { pts, cum, total: cum[cum.length - 1] || 1, departures: r.timetable.departures, roundTripMin: r.timetable.roundTripMin, mesh };
+    const nDep = r.timetable.departures.length;
+    return {
+      pts, cum, total: cum[cum.length - 1] || 1,
+      departures: r.timetable.departures, roundTripMin: r.timetable.roundTripMin, mesh,
+      yaw: new Float64Array(nDep), yawInit: new Uint8Array(nDep),
+    };
   });
 
   const clockEl = makeClockReadout();
@@ -155,14 +168,21 @@ export async function loadTransit(
 
       for (const r of routes) {
         let n = 0;
-        for (const d of r.departures) {
-          const since = clockMin - d;
-          if (since < 0 || since > r.roundTripMin) continue; // bus not en route now
+        for (let di = 0; di < r.departures.length; di++) {
+          const since = clockMin - r.departures[di];
+          if (since < 0 || since > r.roundTripMin) {
+            r.yawInit[di] = 0; // off the road now; next trip starts fresh
+            continue;
+          }
           const frac = since / r.roundTripMin;               // 0..1 over the round trip
           const u = frac < 0.5 ? frac * 2 : (1 - frac) * 2;   // there-and-back along the line
           const p = alongPolyline(r, u);
+          // Buses run backward on the return leg, so flip the facing for u falling.
+          const target = frac < 0.5 ? Math.atan2(p.dx, p.dz) : Math.atan2(-p.dx, -p.dz);
+          if (r.yawInit[di]) r.yaw[di] = dampAngle(r.yaw[di], target, YAW_LAMBDA, dt);
+          else { r.yaw[di] = target; r.yawInit[di] = 1; }
           busDummy.position.set(p.x, getGroundY(p.x, p.z) + 4, p.z);
-          busDummy.rotation.set(0, Math.atan2(p.dx, p.dz), 0); // face travel direction
+          busDummy.rotation.set(0, r.yaw[di], 0);
           busDummy.updateMatrix();
           r.mesh.setMatrixAt(n++, busDummy.matrix);
         }

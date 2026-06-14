@@ -212,6 +212,48 @@ export function densifyPath(path: Vec2[], maxStep: number): Vec2[] {
   return out;
 }
 
+/** Uniform Catmull-Rom: smooth point on the spline segment p1→p2 at t∈[0,1]. */
+function catmullRom(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, t: number): Vec2 {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  // Standard uniform CR basis; passes through p1 (t=0) and p2 (t=1).
+  const f = (a: number, b: number, c: number, d: number): number =>
+    0.5 * (2 * b + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3);
+  return [f(p0[0], p1[0], p2[0], p3[0]), f(p0[1], p1[1], p2[1], p3[1])];
+}
+
+/**
+ * Resample a polyline as a smooth Catmull-Rom curve at ~`step`-meter spacing,
+ * rounding the angular OSM corners into gentle curves. The curve passes through
+ * every original vertex (endpoints clamped). Falls back to a straight densify
+ * for <3 points. Drop-in replacement for densifyPath where curves are wanted.
+ */
+export function smoothPath(path: Vec2[], step: number): Vec2[] {
+  if (path.length < 3) return densifyPath(path, step);
+  const out: Vec2[] = [path[0]];
+  for (let i = 0; i < path.length - 1; i++) {
+    const p0 = path[i - 1] ?? path[i];
+    const p1 = path[i];
+    const p2 = path[i + 1];
+    const p3 = path[i + 2] ?? path[i + 1];
+    const seg = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
+    const n = Math.max(1, Math.ceil(seg / step));
+    for (let s = 1; s <= n; s++) out.push(catmullRom(p0, p1, p2, p3, s / n));
+  }
+  return out;
+}
+
+/**
+ * Frame-rate-independent angle damping toward `target` (shortest way round),
+ * for smooth vehicle turning instead of snapping heading per segment. `lambda`
+ * is the responsiveness (higher = quicker); ~5 reads as a gentle lean.
+ */
+export function dampAngle(current: number, target: number, lambda: number, dt: number): number {
+  let diff = target - current;
+  diff = Math.atan2(Math.sin(diff), Math.cos(diff)); // wrap to [-π, π]
+  return current + diff * (1 - Math.exp(-lambda * dt));
+}
+
 /**
  * Fit an oriented rectangle to a footprint by testing each edge direction
  * and keeping the smallest-area box (rotating-calipers-lite). Returns the

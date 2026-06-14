@@ -6,12 +6,14 @@
 
 import * as THREE from "three";
 import type { WorldData } from "./types";
-import { buildRibbon, densifyPath } from "./geometry";
+import { buildRibbon, smoothPath } from "./geometry";
 import { asphaltTexture, gravelTexture } from "./textures";
 
 /** Road surface sits this far above terrain — also the curb depth (the road is a
- *  thin raised slab: surface at +ROAD_LIFT, curb walls down to the terrain). */
-const ROAD_LIFT = 0.05;
+ *  thin raised slab: surface at +ROAD_LIFT, curb walls down to the terrain).
+ *  Raised to a proper curb height so ground cover (grass/weeds scattered on the
+ *  terrain) doesn't poke up through the carriageway. */
+const ROAD_LIFT = 0.18;
 const MARKING_LIFT = 0.04;
 
 /** Highway classes that get a painted center line. */
@@ -68,8 +70,9 @@ export function buildRoads(world: WorldData, heightAt: (x: number, z: number) =>
   const half = world.sizeMeters / 2;
 
   for (const road of world.roads) {
-    // Clamp points to the tile so roads don't shoot past the terrain edge.
-    const path = densifyPath(road.path, 6).map(
+    // Round the angular OSM polyline into a smooth curve (4 m sampling), then
+    // clamp to the tile so roads don't shoot past the terrain edge.
+    const path = smoothPath(road.path, 4).map(
       ([x, z]) => [Math.max(-half, Math.min(half, x)), Math.max(-half, Math.min(half, z))] as [number, number],
     );
     const target = road.surface === "gravel" ? gravel : road.surface === "dirt" ? dirt : asphalt;

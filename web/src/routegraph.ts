@@ -23,7 +23,7 @@
  */
 
 import type { RoadData, RailData, Vec2 } from "./types";
-import { densifyPath } from "./geometry";
+import { smoothPath } from "./geometry";
 
 // ── Public route abstraction ────────────────────────────────────────────────
 
@@ -236,7 +236,7 @@ function emitEdge(
   stepM: number,
   skipFirst: boolean,
 ): number {
-  const dense = densifyPath(forward ? edge.poly : [...edge.poly].reverse(), stepM);
+  const dense = smoothPath(forward ? edge.poly : [...edge.poly].reverse(), stepM);
   let t = t0;
   for (let i = 0; i < dense.length; i++) {
     if (i > 0) {
@@ -330,7 +330,7 @@ export class RailRouteSource implements RouteSource {
     const line = this.lines[index];
     if (!line) return null;
     const speed = SPEED.train;
-    const dense = densifyPath(line, this.stepM);
+    const dense = smoothPath(line, this.stepM);
     // Out and back: A→B then B→A so the train reverses at the terminus.
     const round: Vec2[] = [...dense, ...[...dense].reverse().slice(1)];
 

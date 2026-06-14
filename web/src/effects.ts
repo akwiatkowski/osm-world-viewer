@@ -6,8 +6,8 @@
  * tone mapping + output color space are applied by PostProcessing itself
  * (outputColorTransform, driven by renderer.toneMapping = ACES).
  *
- * God rays were DROPPED in the migration (no WebGPU node equivalent; ADR-12).
- * AO is added in a follow-up (Stage 2, GTAO node + MRT normal).
+ * AO is a GTAO node reading the MRT normal+depth output. God rays were DROPPED
+ * in the migration (no WebGPU node equivalent; ADR-12).
  */
 
 import { PostProcessing, WebGPURenderer } from "three/webgpu";
@@ -36,12 +36,10 @@ export interface Post {
   post: PostProcessing;
   /** Select the color-grade look preset. */
   setLook(mode: LookMode): void;
-  /** Toggle ambient occlusion (Stage 2 — currently a no-op stub). */
+  /** Toggle ambient occlusion (GTAO). */
   setAO(enabled: boolean): void;
   /** Bloom strength, 0 = off. */
   setBloom(intensity: number): void;
-  /** God rays were dropped (no-op; kept so the panel/adaptive wiring is stable). */
-  setGodRays(enabled: boolean): void;
   /** Resize internal post buffers (bloom). */
   setSize(width: number, height: number): void;
 }
@@ -102,9 +100,6 @@ export function createPost(renderer: WebGPURenderer, scene: THREE.Scene, camera:
     },
     setBloom(intensity: number) {
       bloomPass.strength.value = intensity;
-    },
-    setGodRays(_enabled: boolean) {
-      // Dropped in the WebGPU migration (ADR-12) — no node equivalent.
     },
     setSize(width: number, height: number) {
       bloomPass.setSize(width, height);

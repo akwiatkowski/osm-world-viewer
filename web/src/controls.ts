@@ -39,7 +39,6 @@ export interface QualityInitial {
   dpr: number;
   ao: boolean;
   bloom: number;
-  godRays: boolean;
   mist: boolean;
   cloudShadows: boolean;
   shadow: number;
@@ -77,7 +76,6 @@ export interface PanelBindings {
   setDpr(v: number): void;
   setAO(b: boolean): void;
   setBloom(v: number): void;
-  setGodRays(b: boolean): void;
   setMist(b: boolean): void;
   setCloudShadows(b: boolean): void;
   setShadow(size: number): void;
@@ -268,7 +266,6 @@ export class ControlPanel {
     set("#c-dpr", String(q.dpr));
     set("#c-ao", q.ao);
     set("#c-bloom", String(Math.round(q.bloom * 100)));
-    set("#c-godrays", q.godRays);
     set("#c-mist", q.mist);
     set("#c-cloudshadow", q.cloudShadows);
     set("#c-shadow", String(q.shadow));
@@ -322,7 +319,6 @@ export class ControlPanel {
     on("#c-dpr", "change", (e) => b.setDpr(parseFloat(e.value)));
     on("#c-ao", "change", (e) => b.setAO(e.checked));
     on("#c-bloom", "input", (e) => b.setBloom(parseFloat(e.value) / 100));
-    on("#c-godrays", "change", (e) => b.setGodRays(e.checked));
     on("#c-mist", "change", (e) => b.setMist(e.checked));
     on("#c-cloudshadow", "change", (e) => b.setCloudShadows(e.checked));
     on("#c-shadow", "change", (e) => b.setShadow(parseInt(e.value, 10)));
@@ -486,7 +482,6 @@ export class ControlPanel {
       <label>Shadows <select id="c-shadow">${opt([1024, 2048, 4096], ["1k", "2k", "4k"])}</select></label>
       <label>Bloom <input type="range" id="c-bloom" min="0" max="150" step="5" value="55"></label>
       <label class="ck"><input type="checkbox" id="c-ao"> Ambient occlusion</label>
-      <label class="ck"><input type="checkbox" id="c-godrays"> God rays</label>
       <label class="ck"><input type="checkbox" id="c-adaptive"> Auto-drop quality if &lt;5 fps</label>
     `;
   }

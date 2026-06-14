@@ -83,10 +83,6 @@ export function buildReeds(world: WorldData, heightAt: (x: number, z: number) =>
     }
   }
 
-  // Debug (WebGPU migration): confirm whether any reeds spawned in this tile —
-  // distinguishes "no water here" from a rendering/sway regression.
-  console.log(`[reeds] ${spots.length} tufts`);
-
   if (spots.length === 0) {
     return { group, update() {}, setSeason() {} };
   }

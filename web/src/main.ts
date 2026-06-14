@@ -200,8 +200,7 @@ async function init(): Promise<void> {
 
   // --- Post + HUD ---------------------------------------------------------------
   // WebGPU node post chain (ADR-12 Phase 3): bloom + color grade + vignette + ACES.
-  // God rays were dropped (no node equivalent); AO is Stage 2 (setAO is a stub).
-  const { post, setLook, setAO, setBloom, setGodRays, setSize: setPostSize } = createPost(renderer, scene, camera);
+  const { post, setLook, setAO, setBloom, setSize: setPostSize } = createPost(renderer, scene, camera);
   const hud = new Hud();
 
   // --- Time of day state ----------------------------------------------------------
@@ -268,15 +267,8 @@ async function init(): Promise<void> {
       case "Digit2": hours = 12; break;
       case "Digit3": hours = 18.5; break;
       case "Digit4": hours = 0; break;
-      default: return; // unhandled key (movement etc.) — don't log
+      default: return; // unhandled key (movement etc.)
     }
-    // Hotkey debug trace (WebGPU migration): correlate keypresses with any freeze
-    // or visual glitch Olek reports. Logs the resulting state after the action.
-    console.log(
-      `[hotkey] ${e.code} → hours=${hours.toFixed(1)} season=${seasonName} ` +
-        `weather=${weather.kind} look=${LOOK_MODES[lookIdx]} paused=${timePaused} ` +
-        `speed=${timeSpeed} labels=${labels.isVisible()}`,
-    );
   });
 
   const resize = (): void => {
@@ -308,7 +300,7 @@ async function init(): Promise<void> {
     windDirDeg: THREE.MathUtils.radToDeg(wind.direction),
     powerLines: power.group.visible,
     borders: true,
-    quality: { dpr: renderer.getPixelRatio(), ao: true, bloom: 0.55, godRays: true, mist: true, cloudShadows: true, shadow: 4096, fogScale: 1, adaptive: false },
+    quality: { dpr: renderer.getPixelRatio(), ao: true, bloom: 0.55, mist: true, cloudShadows: true, shadow: 4096, fogScale: 1, adaptive: false },
     setHours: (h) => { hours = h; },
     setDayOfYear: (d) => { applyDay(d); },
     setSpeed: (s) => { timeSpeed = THREE.MathUtils.clamp(s, 1, 3600); },
@@ -325,7 +317,6 @@ async function init(): Promise<void> {
     setDpr: (v) => pendingGpuOps.push(() => { renderer.setPixelRatio(v); resize(); }),
     setAO: (b) => setAO(b),
     setBloom: (v) => setBloom(v),
-    setGodRays: (b) => setGodRays(b),
     setMist: (b) => { dayNight.mistEnabled = b; },
     setCloudShadows: (b) => { cloudShadows = b; },
     setShadow: (size) => pendingGpuOps.push(() => dayNight.setShadowMapSize(size)),
@@ -356,7 +347,6 @@ async function init(): Promise<void> {
     { down: () => pendingGpuOps.push(() => { renderer.setPixelRatio(1); resize(); }), up: () => pendingGpuOps.push(() => { renderer.setPixelRatio(initialDpr); resize(); }) },
     { down: () => setAO(false), up: () => setAO(true) },
     { down: () => pendingGpuOps.push(() => dayNight.setShadowMapSize(2048)), up: () => pendingGpuOps.push(() => dayNight.setShadowMapSize(4096)) },
-    { down: () => setGodRays(false), up: () => setGodRays(true) },
     { down: () => setBloom(0), up: () => setBloom(0.55) },
   ];
   let qualityLevel = 0; // 0 = full quality; higher = more rungs dropped

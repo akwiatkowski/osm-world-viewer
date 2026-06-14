@@ -84,8 +84,11 @@ export class SchematicMap {
       this.canvas.title = "click to teleport";
       this.canvas.addEventListener("click", (e) => {
         const rect = this.canvas.getBoundingClientRect();
-        const [x, z] = this.screenToLocal(e.clientX - rect.left, e.clientY - rect.top);
-        onTeleport(x, z);
+        // Map via the actual rendered rect (robust to the border/DPR), as a
+        // 0..1 fraction across the tile, then to local meters.
+        const fx = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+        const fz = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+        onTeleport(fx * this.world.sizeMeters - this.half, fz * this.world.sizeMeters - this.half);
       });
     }
   }
@@ -94,12 +97,6 @@ export class SchematicMap {
   private toPx(x: number, z: number): [number, number] {
     const k = this.size / this.world.sizeMeters;
     return [(x + this.half) * k, (z + this.half) * k];
-  }
-
-  /** Inverse: a CSS pixel (within the canvas) → world meters (x, z). */
-  private screenToLocal(sx: number, sy: number): [number, number] {
-    const m = this.world.sizeMeters / this.size;
-    return [sx * m - this.half, sy * m - this.half];
   }
 
   private fillPolys(ctx: CanvasRenderingContext2D, polys: Vec2[][] | undefined, color: string): void {

@@ -76,11 +76,18 @@ export class Player {
     if (!enabled) this.keys.clear();
   }
 
-  /** Jump to a world position (minimap click). Keeps yaw/pitch, resets fall. */
+  /** Jump to a world position (map click). Keeps yaw/pitch, resets fall. */
   teleport(target: THREE.Vector3): void {
     this.position.copy(target);
     this.vy = 0;
-    this.body.setNextKinematicTranslation({ x: target.x, y: target.y, z: target.z });
+    const p = { x: target.x, y: target.y, z: target.z };
+    // Move the body NOW: setTranslation sets the current translation, so the
+    // next step() reads the teleported position as its base. Queuing only the
+    // *next* kinematic target (as before) was clobbered every frame, because
+    // step() bases its move on body.translation(), which is still the old spot
+    // until a physics step runs — so the teleport never took effect.
+    this.body.setTranslation(p, true);
+    this.body.setNextKinematicTranslation(p);
   }
 
   /** Fixed-timestep physics update; call from the accumulator loop. */

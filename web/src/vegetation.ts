@@ -570,6 +570,49 @@ function orientedGrid(
   }
 }
 
+/** Per-instance transform (+ optional colour) returned by a placeInstances callback. */
+interface InstancePlacement {
+  pos: [number, number, number];
+  /** Rotation about +Y (radians). Default 0. */
+  yaw?: number;
+  /** Uniform scale, or [sx, sy, sz]. Default 1. */
+  scale?: number | [number, number, number];
+  /** Per-instance colour (the callback owns/reuses a scratch Color). */
+  color?: THREE.Color;
+}
+
+/**
+ * Build an InstancedMesh by calling `place(i)` for each of `count` instances —
+ * the helper owns the Matrix4/Quaternion/Vector3 scratch and the compose +
+ * setMatrixAt + setColorAt boilerplate that was copy-pasted across every veg
+ * feature. `place` runs in index order, so any rng() it calls keeps the
+ * deterministic world sequence intact.
+ */
+function placeInstances(
+  geo: THREE.BufferGeometry,
+  mat: THREE.Material,
+  count: number,
+  place: (i: number) => InstancePlacement,
+): THREE.InstancedMesh {
+  const mesh = new THREE.InstancedMesh(geo, mat, count);
+  const m = new THREE.Matrix4();
+  const q = new THREE.Quaternion();
+  const up = new THREE.Vector3(0, 1, 0);
+  const v = new THREE.Vector3();
+  const s = new THREE.Vector3();
+  for (let i = 0; i < count; i++) {
+    const p = place(i);
+    q.setFromAxisAngle(up, p.yaw ?? 0);
+    if (typeof p.scale === "number") s.set(p.scale, p.scale, p.scale);
+    else if (p.scale) s.set(p.scale[0], p.scale[1], p.scale[2]);
+    else s.set(1, 1, 1);
+    m.compose(v.set(p.pos[0], p.pos[1], p.pos[2]), q, s);
+    mesh.setMatrixAt(i, m);
+    if (p.color) mesh.setColorAt(i, p.color);
+  }
+  return mesh;
+}
+
 export function buildVegetation(world: WorldData, heightAt: (x: number, z: number) => number): VegetationResult {
   const rng = makeRng(7331);
   const group = new THREE.Group();
@@ -877,21 +920,15 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   let shrubMesh: THREE.InstancedMesh | null = null;
   if (shrubSpots.length > 0) {
     const shrubGeo = leafyCanopyGeometry(rng, 0.9, 0.55, 10, 0.7, 0.0);
-    shrubMesh = new THREE.InstancedMesh(shrubGeo, shrubMat, shrubSpots.length);
-    const m = new THREE.Matrix4();
-    const q = new THREE.Quaternion();
-    const yAxis = new THREE.Vector3(0, 1, 0);
-    const v = new THREE.Vector3();
-    const s = new THREE.Vector3();
     const c = new THREE.Color();
-    shrubSpots.forEach(([x, z], i) => {
+    shrubMesh = placeInstances(shrubGeo, shrubMat, shrubSpots.length, (i) => {
+      const [x, z] = shrubSpots[i];
       const scale = 0.7 + rng() * 0.7;
-      q.setFromAxisAngle(yAxis, rng() * Math.PI * 2);
-      m.compose(v.set(x, heightAt(x, z) - 0.05, z), q, s.set(scale, scale * (0.8 + rng() * 0.4), scale));
-      shrubMesh!.setMatrixAt(i, m);
+      const yaw = rng() * Math.PI * 2;
+      const sy = scale * (0.8 + rng() * 0.4);
       const b = 0.82 + rng() * 0.18;
       c.setRGB(b * (1 + 0.06 * (rng() - 0.5)), b, b * (1 - 0.06 * (rng() - 0.5)));
-      shrubMesh!.setColorAt(i, c);
+      return { pos: [x, heightAt(x, z) - 0.05, z], yaw, scale: [scale, sy, scale], color: c };
     });
     shrubMesh.castShadow = true;
     shrubMesh.receiveShadow = true;
@@ -924,16 +961,11 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   let vineMesh: THREE.InstancedMesh | null = null;
   if (vineSpots.length > 0) {
     const vineGeo = leafyCanopyGeometry(rng, 0.32, 0.55, 5, 0.5, 0.35); // thin, ~1.4 m tall row segment
-    vineMesh = new THREE.InstancedMesh(vineGeo, vineMat, vineSpots.length);
-    const m = new THREE.Matrix4();
-    const q = new THREE.Quaternion();
-    const yAxis = new THREE.Vector3(0, 1, 0);
-    const v = new THREE.Vector3();
-    const s = new THREE.Vector3();
-    vineSpots.forEach(([x, z], i) => {
-      q.setFromAxisAngle(yAxis, rng() * Math.PI * 2);
-      m.compose(v.set(x, heightAt(x, z) - 0.05, z), q, s.set(1, 0.9 + rng() * 0.3, 1));
-      vineMesh!.setMatrixAt(i, m);
+    vineMesh = placeInstances(vineGeo, vineMat, vineSpots.length, (i) => {
+      const [x, z] = vineSpots[i];
+      const yaw = rng() * Math.PI * 2;
+      const sy = 0.9 + rng() * 0.3;
+      return { pos: [x, heightAt(x, z) - 0.05, z], yaw, scale: [1, sy, 1] };
     });
     vineMesh.castShadow = true;
     vineMesh.customDepthMaterial = leafDepthMat;
@@ -942,14 +974,9 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   if (postSpots.length > 0) {
     const postGeo = new THREE.CylinderGeometry(0.04, 0.05, 1.5, 5);
     postGeo.translate(0, 0.75, 0);
-    const postMesh = new THREE.InstancedMesh(postGeo, barkMat, postSpots.length);
-    const m = new THREE.Matrix4();
-    const q = new THREE.Quaternion();
-    const v = new THREE.Vector3();
-    const s = new THREE.Vector3(1, 1, 1);
-    postSpots.forEach(([x, z], i) => {
-      m.compose(v.set(x, heightAt(x, z) - 0.05, z), q, s);
-      postMesh.setMatrixAt(i, m);
+    const postMesh = placeInstances(postGeo, barkMat, postSpots.length, (i) => {
+      const [x, z] = postSpots[i];
+      return { pos: [x, heightAt(x, z) - 0.05, z] };
     });
     postMesh.castShadow = true;
     group.add(postMesh);
@@ -970,23 +997,15 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
       roughness: 0.85,
     });
     addVegShader(blossomMat, uniforms, 0.07, 3.0, false, false, false); // sway only
-    blossomMesh = new THREE.InstancedMesh(blossomGeo, blossomMat, blossomSpots.length);
-    const m = new THREE.Matrix4();
-    const q = new THREE.Quaternion();
-    const yAxis = new THREE.Vector3(0, 1, 0);
-    const v = new THREE.Vector3();
-    const s = new THREE.Vector3();
     const c = new THREE.Color();
-    blossomSpots.forEach((t, i) => {
+    blossomMesh = placeInstances(blossomGeo, blossomMat, blossomSpots.length, (i) => {
+      const t = blossomSpots[i];
       const scale = 0.8 + rng() * 0.6;
-      const y = heightAt(t.x, t.z) - 0.1;
-      q.setFromAxisAngle(yAxis, rng() * Math.PI * 2);
-      m.compose(v.set(t.x, y, t.z), q, s.set(scale, scale, scale));
-      blossomMesh!.setMatrixAt(i, m);
+      const yaw = rng() * Math.PI * 2;
       // Per-instance pink, near-white to a deeper blossom pink.
       const p = 0.55 + rng() * 0.45;
       c.setRGB(1.0, 0.72 + 0.2 * p, 0.78 + 0.15 * p);
-      blossomMesh!.setColorAt(i, c);
+      return { pos: [t.x, heightAt(t.x, t.z) - 0.1, t.z], yaw, scale, color: c };
     });
     blossomMesh.castShadow = false;
     blossomMesh.visible = false; // spring only
@@ -1029,19 +1048,12 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   if (fruitInstances.length > 0) {
     const fruitGeo = new THREE.IcosahedronGeometry(1, 0);
     const fruitMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5, flatShading: true });
-    fruitMesh = new THREE.InstancedMesh(fruitGeo, fruitMat, fruitInstances.length);
-    const m = new THREE.Matrix4();
-    const q = new THREE.Quaternion();
-    const yAxis = new THREE.Vector3(0, 1, 0);
-    const v = new THREE.Vector3();
-    const s = new THREE.Vector3();
     const c = new THREE.Color();
-    fruitInstances.forEach((f, i) => {
-      q.setFromAxisAngle(yAxis, rng() * Math.PI * 2);
-      m.compose(v.set(f.x, f.y, f.z), q, s.set(f.r, f.r, f.r));
-      fruitMesh!.setMatrixAt(i, m);
+    fruitMesh = placeInstances(fruitGeo, fruitMat, fruitInstances.length, (i) => {
+      const f = fruitInstances[i];
+      const yaw = rng() * Math.PI * 2;
       c.set(f.color);
-      fruitMesh!.setColorAt(i, c);
+      return { pos: [f.x, f.y, f.z], yaw, scale: f.r, color: c };
     });
     fruitMesh.castShadow = true;
     fruitMesh.visible = false; // setSeason reveals it in summer/autumn
@@ -1073,19 +1085,12 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     const litterGeo = new THREE.PlaneGeometry(1, 1);
     litterGeo.rotateX(-Math.PI / 2); // lie flat, normal up
     const litterMat = new THREE.MeshStandardMaterial({ map: foliageMap, alphaTest: 0.4, side: THREE.DoubleSide, roughness: 1.0 });
-    litterMesh = new THREE.InstancedMesh(litterGeo, litterMat, litterSpots.length);
-    const m = new THREE.Matrix4();
-    const q = new THREE.Quaternion();
-    const yAxis = new THREE.Vector3(0, 1, 0);
-    const v = new THREE.Vector3();
-    const s = new THREE.Vector3();
     const c = new THREE.Color();
-    litterSpots.forEach((p, i) => {
-      q.setFromAxisAngle(yAxis, rng() * Math.PI * 2);
-      m.compose(v.set(p.x, heightAt(p.x, p.z) + 0.03, p.z), q, s.set(p.size, 1, p.size));
-      litterMesh!.setMatrixAt(i, m);
+    litterMesh = placeInstances(litterGeo, litterMat, litterSpots.length, (i) => {
+      const p = litterSpots[i];
+      const yaw = rng() * Math.PI * 2;
       c.set(p.color);
-      litterMesh!.setColorAt(i, c);
+      return { pos: [p.x, heightAt(p.x, p.z) + 0.03, p.z], yaw, scale: [p.size, 1, p.size], color: c };
     });
     litterMesh.receiveShadow = true;
     litterMesh.visible = false; // setSeason reveals it in autumn
@@ -1134,25 +1139,18 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
 
   let grassMesh: THREE.InstancedMesh | null = null;
   if (tufts.length > 0) {
-    grassMesh = new THREE.InstancedMesh(grassGeometry(), grassMat, tufts.length);
-    const m = new THREE.Matrix4();
-    const q = new THREE.Quaternion();
-    const yAxis = new THREE.Vector3(0, 1, 0);
-    const v = new THREE.Vector3();
-    const s = new THREE.Vector3();
     const c = new THREE.Color();
-    tufts.forEach(([x, z], i) => {
-      q.setFromAxisAngle(yAxis, rng() * Math.PI);
+    grassMesh = placeInstances(grassGeometry(), grassMat, tufts.length, (i) => {
+      const [x, z] = tufts[i];
+      const yaw = rng() * Math.PI;
       // Mown lawn: shorter, slightly narrower blades; meadow/other: tall.
       const lawn = tuftLawn[i];
       const w = (lawn ? 0.26 : 0.3) + rng() * 0.22;
       const h = lawn ? 0.1 + rng() * 0.1 : 0.28 + rng() * 0.3;
-      m.compose(v.set(x, heightAt(x, z) - 0.02, z), q, s.set(w, h, w));
-      grassMesh!.setMatrixAt(i, m);
       // Near-white jitter multiplied over grassMat.color (the season hue).
       const b = 0.85 + rng() * 0.18;
       c.setRGB(b * (1 + 0.05 * (rng() - 0.5)), b, b * (1 - 0.05 * (rng() - 0.5)));
-      grassMesh!.setColorAt(i, c);
+      return { pos: [x, heightAt(x, z) - 0.02, z], yaw, scale: [w, h, w], color: c };
     });
     // Grass neither casts nor receives crisp shadows — too noisy, costs fill.
     group.add(grassMesh);
@@ -1168,20 +1166,13 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   addVegShader(flowerMat, uniforms, 0.1, 0.5, false, false, false); // sway like grass, no snow
   let flowerMesh: THREE.InstancedMesh | null = null;
   if (flowerSpots.length > 0) {
-    flowerMesh = new THREE.InstancedMesh(grassGeometry(), flowerMat, flowerSpots.length);
-    const m = new THREE.Matrix4();
-    const q = new THREE.Quaternion();
-    const yAxis = new THREE.Vector3(0, 1, 0);
-    const v = new THREE.Vector3();
-    const s = new THREE.Vector3();
     const c = new THREE.Color();
-    flowerSpots.forEach((f, i) => {
-      q.setFromAxisAngle(yAxis, rng() * Math.PI);
+    flowerMesh = placeInstances(grassGeometry(), flowerMat, flowerSpots.length, (i) => {
+      const f = flowerSpots[i];
+      const yaw = rng() * Math.PI;
       const sz = 0.22 + rng() * 0.16;
-      m.compose(v.set(f.x, heightAt(f.x, f.z) - 0.02, f.z), q, s.set(sz, sz + 0.12, sz));
-      flowerMesh!.setMatrixAt(i, m);
       c.set(f.color);
-      flowerMesh!.setColorAt(i, c);
+      return { pos: [f.x, heightAt(f.x, f.z) - 0.02, f.z], yaw, scale: [sz, sz + 0.12, sz], color: c };
     });
     group.add(flowerMesh);
   }
@@ -1255,23 +1246,16 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   addVegShader(weedMat, uniforms, 0.14, 0.9, false, false, false); // tall sway, no snow
   let weedMesh: THREE.InstancedMesh | null = null;
   if (weedSpots.length > 0) {
-    weedMesh = new THREE.InstancedMesh(grassGeometry(), weedMat, weedSpots.length);
-    const m = new THREE.Matrix4();
-    const q = new THREE.Quaternion();
-    const yAxis = new THREE.Vector3(0, 1, 0);
-    const v = new THREE.Vector3();
-    const s = new THREE.Vector3();
     const c = new THREE.Color();
-    weedSpots.forEach(([x, z], i) => {
-      q.setFromAxisAngle(yAxis, rng() * Math.PI);
+    weedMesh = placeInstances(grassGeometry(), weedMat, weedSpots.length, (i) => {
+      const [x, z] = weedSpots[i];
+      const yaw = rng() * Math.PI;
       const w = 0.4 + rng() * 0.3;
       const h = 0.6 + rng() * 0.5;
-      m.compose(v.set(x, heightAt(x, z) - 0.02, z), q, s.set(w, h, w));
-      weedMesh!.setMatrixAt(i, m);
       // Near-white jitter multiplied over weedMat.color (the season hue).
       const bb = 0.85 + rng() * 0.2;
       c.setRGB(bb, bb, bb);
-      weedMesh!.setColorAt(i, c);
+      return { pos: [x, heightAt(x, z) - 0.02, z], yaw, scale: [w, h, w], color: c };
     });
     group.add(weedMesh);
   }

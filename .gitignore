@@ -1,19 +1,17 @@
-# Coordinates are private — share config.example.json instead.
-config.json
-
-# Generated data (cheap to regenerate from the OSM/SRTM inputs).
-# Worlds + manifest now live under ~/projects/output/osm-explorer-2, surfaced
-# to the dev server via this symlink — never commit either.
-cache/
-web/public/world.json
+# Scenes live under ~/projects/llm/output/geo-extracts (produced by the
+# Miasteczko geo-extractor), surfaced to the dev server via this symlink —
+# never commit it.
 web/public/data
 
-# Toolchains
-tools/.venv/
-tools/__pycache__/
+# Build output / deps
 node_modules/
 web/node_modules/
 web/dist/
 
+# Retired Python extractor — files removed from git, but local artifacts may
+# linger (private coords in config.json, osmium clip cache, venv). Keep ignored.
+config.json
+cache/
+tools/
+
 .DS_Store
-web/public/tiles/

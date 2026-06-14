@@ -1,8 +1,9 @@
 # OSM Explorer 2
 
-Walk through real Polish places in the browser. A Python CLI extracts a tile
-of OpenStreetMap + SRTM elevation data around any coordinates; a Three.js app
-renders it as an explorable first-person world — real buildings and roads,
+Walk through real Polish places in the browser. The Miasteczko geo-extractor
+(Julia, `~/projects/llm/urban/miasteczko-jl`) extracts a tile of OpenStreetMap +
+SRTM elevation data around any coordinates; a Three.js app renders it as an
+explorable first-person world — real buildings and roads,
 procedurally generated forests, day/night cycle, weather, and a physics-based
 walking controller.
 
@@ -13,17 +14,23 @@ and GPU instancing live.
 ## Quick start
 
 ```sh
-make install                     # Python venv + npm deps
-cp config.example.json config.json   # set your lat/lon (gitignored)
-make extract                     # → web/public/world.json
-make dev                         # → http://localhost:5173
+make install                     # npm deps
+make dev                         # → http://localhost:5173/?place=mialy
 ```
 
-Or extract any place ad hoc:
+Scenes are produced by the Miasteczko geo-extractor into
+`~/projects/llm/output/geo-extracts/`; `web/public/data` symlinks to it. Add a
+scene by running the extractor's `render3d` engine for a coordinate, e.g.:
 
 ```sh
-cd tools && .venv/bin/python extract_world.py --lat 52.48 --lon 17.21 --size 1000 --name "Somewhere"
+cd ~/projects/llm/urban/miasteczko-jl
+mise exec -- julia --project=. -e 'using Miasteczko.Extractor; using Miasteczko.Geo: Coord; \
+  Extractor.extract(Coord(52.80927, 16.1757); extent_m=1000, engines=[:render3d], label="Miały")'
+# → ~/projects/llm/output/geo-extracts/52.809_16.176/render3d/scene.json.gz
 ```
+
+The app lists every cell whose bundle includes the `render3d` engine; pick one
+with `?place=<slug>` (or the raw `?place=<cell>`).
 
 ## Controls
 
@@ -43,11 +50,16 @@ Debug URL params: `?x=…&z=…&yaw=…&hours=…&weather=rain`.
 ## How it works
 
 ```
-config.json ──→ tools/extract_world.py
-                  osmium extract (clips 1.9 GB Poland PBF in seconds)
-                  pyosmium parse: buildings, roads, landuse, water, trees, lamps
-                  rasterio: SRTM 90 m → 2 m grid (bilinear)
-                ──→ web/public/world.json   (semantic data, local meters)
+Miasteczko geo-extractor (Julia, separate repo)
+  osmium clip + parse: buildings, roads, landuse, water, trees, lamps
+  SRTM1 30 m elevation → local grid
+  render3d engine ──→ geo-extracts/<cell>/render3d/scene.json.gz
+                      (semantic WorldData, local meters, gzipped)
+
+web/public/data ─symlink→ ~/projects/llm/output/geo-extracts/
+  manifest.json   { cells: [{ cell, label, slug, center, extent_m, … }] }
+  places.ts       lists render3d-capable cells; loadWorld() gunzips scene.json.gz
+                  in-browser (DecompressionStream when bytes are still gzipped)
 
 web/ (Vite + TS + Three.js + Rapier)
   terrain.ts     heightfield mesh, landuse vertex tints, pond carving
@@ -69,13 +81,13 @@ web/ (Vite + TS + Three.js + Rapier)
   minimap.ts     north-up UMP tile minimap with position + view cone
 ```
 
-The minimap uses UMP-pcPL tiles (ump.waw.pl) from the local cache at
-`~/projects/self/odkrywajacpolske/.../tiles/ump`; the extractor copies the
-tiles covering the world (zooms 14–16) into `web/public/tiles/`. Without
-the cache the minimap silently falls back to a plain background.
+The minimap expects UMP-pcPL slippy tiles (ump.waw.pl) under the cell's
+`render3d/tiles/`. The geo-extractor's basemap engine is deferred, so that dir
+is currently absent — failed tile loads are marked "missing" and the minimap
+degrades to a flat land-color fill (no hard-fail).
 
-Data is fully local — `~/projects/llm/input/osm/poland-latest.osm.pbf` and
-the SRTM GeoTIFF. No network calls at runtime.
+Data is fully local — the geo-extractor reads the Poland PBF + SRTM locally and
+writes the bundle to `geo-extracts/`. No network calls at runtime.
 
 Conventions: local meters around the configured center, +X = east,
 +Z = south (Three.js camera-forward = -Z = north). Footprint rings are
@@ -93,7 +105,7 @@ a depth-blit regression with three r170 (GL_INVALID_OPERATION spam).
 ## Tests
 
 ```sh
-make test   # pytest: extractor helpers · vitest: geometry/winding/ribbons
+make test   # vitest: geometry/winding/ribbons, route graph, solar, seasons
 ```
 
 The vitest suite pins down the winding conventions (shoelace sign, outward

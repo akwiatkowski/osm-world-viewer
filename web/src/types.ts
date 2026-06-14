@@ -36,7 +36,7 @@ export interface RoadData {
   path: Vec2[];
   highway: string;
   width: number;
-  surface: "asphalt" | "gravel";
+  surface: "asphalt" | "gravel" | "dirt";
   name: string | null;
 }
 

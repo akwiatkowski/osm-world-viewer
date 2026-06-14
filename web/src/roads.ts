@@ -80,6 +80,7 @@ export function buildRoads(world: WorldData, heightAt: (x: number, z: number) =>
 
   const asphalt: RibbonTarget = { positions: [], uvs: [], indices: [] };
   const gravel: RibbonTarget = { positions: [], uvs: [], indices: [] };
+  const dirt: RibbonTarget = { positions: [], uvs: [], indices: [] };
   const markings: RibbonTarget = { positions: [], uvs: [], indices: [] };
 
   const half = world.sizeMeters / 2;
@@ -89,7 +90,7 @@ export function buildRoads(world: WorldData, heightAt: (x: number, z: number) =>
     const path = densifyPath(road.path, 6).map(
       ([x, z]) => [Math.max(-half, Math.min(half, x)), Math.max(-half, Math.min(half, z))] as [number, number],
     );
-    const target = road.surface === "gravel" ? gravel : asphalt;
+    const target = road.surface === "gravel" ? gravel : road.surface === "dirt" ? dirt : asphalt;
     appendRibbon(target, path, road.width, heightAt, ROAD_LIFT, 0.25, true); // with curb
 
     if (MARKED.has(road.highway) && road.surface === "asphalt") {
@@ -112,6 +113,9 @@ export function buildRoads(world: WorldData, heightAt: (x: number, z: number) =>
   // DoubleSide so the curb side-walls show regardless of winding.
   make(asphalt, new THREE.MeshStandardMaterial({ map: asphaltTexture(), roughness: 0.95, side: THREE.DoubleSide }));
   make(gravel, new THREE.MeshStandardMaterial({ map: gravelTexture(), roughness: 1.0, side: THREE.DoubleSide }));
+  // Dirt paths/footways: the gravel texture tinted earthy brown — distinct from
+  // the grey gravel roads without authoring a separate texture.
+  make(dirt, new THREE.MeshStandardMaterial({ map: gravelTexture(), color: 0x8a6f50, roughness: 1.0, side: THREE.DoubleSide }));
 
   // Dashed center line: alphaMap-free trick — small repeating texture would
   // be overkill; a simple emission-free off-white with polygonOffset works,

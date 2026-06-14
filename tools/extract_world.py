@@ -132,8 +132,11 @@ ROAD_WIDTHS = {
 DEFAULT_ROAD_WIDTH = 5.0
 
 # Unpaved surfaces render with a gravel texture instead of asphalt.
-UNPAVED_HIGHWAYS = {"track", "path", "bridleway"}
-UNPAVED_SURFACES = {"gravel", "dirt", "ground", "unpaved", "sand", "grass", "compacted", "fine_gravel"}
+# Surface classification → one of three runtime road textures.
+DIRT_HIGHWAYS = {"path", "footway", "bridleway", "steps"}     # pedestrian trails
+DIRT_SURFACES = {"dirt", "ground", "earth", "mud", "grass", "sand"}
+GRAVEL_SURFACES = {"gravel", "fine_gravel", "compacted", "unpaved", "pebblestone"}
+PAVED_SURFACES = {"asphalt", "concrete", "paved", "paving_stones", "sett", "cobblestone", "chipseal"}
 
 # Landuse/natural values treated as forest (tree-filled at runtime).
 FOREST_TAGS = {("landuse", "forest"), ("natural", "wood")}
@@ -467,10 +470,20 @@ def building_kind(tags):
 
 
 def road_surface(tags):
-    """'asphalt' or 'gravel' — picks the runtime road texture."""
+    """'asphalt' | 'gravel' | 'dirt' — picks the runtime road texture. An explicit
+    paved surface wins; otherwise dirt/gravel surfaces and pedestrian/track classes
+    map to the unpaved textures."""
     highway = tags.get("highway", "")
     surface = tags.get("surface", "")
-    if highway in UNPAVED_HIGHWAYS or surface in UNPAVED_SURFACES:
+    if surface in PAVED_SURFACES:
+        return "asphalt"
+    if surface in DIRT_SURFACES:
+        return "dirt"
+    if surface in GRAVEL_SURFACES:
+        return "gravel"
+    if highway in DIRT_HIGHWAYS:
+        return "dirt"
+    if highway == "track":
         return "gravel"
     return "asphalt"
 

@@ -221,6 +221,7 @@ async function init(): Promise<void> {
     water.setSeason(s);
     reeds.setSeason(s);
     fences.setSeason(s);
+    buildings.setSeason(s);
   };
   applyDay(dayOfYear);
 

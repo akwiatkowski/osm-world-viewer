@@ -14,8 +14,11 @@
 
 import * as THREE from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import { MeshStandardNodeMaterial } from "three/webgpu";
+import { attribute, Fn, mix, normalWorld, smoothstep, texture, uniform, uv, vec2, vec3 } from "three/tsl";
 import type { BuildingData, Vec2, WorldData } from "./types";
 import { ensureWinding, makeRng, orientedBoundingBox, polygonArea, polygonCentroid } from "./geometry";
+import type { SeasonAppearance } from "./season";
 import { brickTexture, metalRoofTexture, plankTexture, plasterTexture, roofTileTexture, windowGlowTexture } from "./textures";
 
 const METERS_PER_LEVEL = 2.8;
@@ -248,6 +251,8 @@ export interface BuildingsResult {
   litGlass: THREE.MeshStandardMaterial;
   /** Ground light-pool quads + their material — opacity ramped at night. */
   windowGlow: { mat: THREE.MeshBasicMaterial; mesh: THREE.InstancedMesh };
+  /** Repaint for the season — currently drives snow on the roofs. */
+  setSeason(s: SeasonAppearance): void;
 }
 
 type RoofKind = "gabled" | "hipped" | "pyramidal" | "flat";
@@ -742,12 +747,31 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
   const brick = brickTexture();
   const tile = roofTileTexture();
   const metal = metalRoofTexture();
-  const wallMats: [GeoBuilder, THREE.MeshStandardMaterial][] = [
+
+  // Snow on roofs in winter: a colorNode mixes the roof albedo (map × roofTint
+  // vertex colour) toward snow-white on up-facing surfaces, driven by uSnow (set
+  // by setSeason). Map sampled with the scaled UV (node texture() doesn't apply
+  // the texture matrix); normalMap stays native.
+  const uSnow = uniform(0);
+  const roofSnowColor = (map: THREE.Texture) => {
+    const rep = map.repeat;
+    return Fn(() => {
+      const albedo = texture(map, uv().mul(vec2(rep.x, rep.y))).rgb.mul(attribute("color", "vec3"));
+      const upMask = smoothstep(0.2, 0.6, normalWorld.y); // snow sits on the pitch, not eave undersides
+      return mix(albedo, vec3(0.92, 0.94, 0.98), uSnow.mul(upMask).clamp(0.0, 1.0));
+    })();
+  };
+  const tileRoofMat = new MeshStandardNodeMaterial({ normalMap: tile.normalMap, roughness: 0.8 });
+  tileRoofMat.colorNode = roofSnowColor(tile.map);
+  const metalRoofMat = new MeshStandardNodeMaterial({ normalMap: metal.normalMap, roughness: 0.6, metalness: 0.3 });
+  metalRoofMat.colorNode = roofSnowColor(metal.map);
+
+  const wallMats: [GeoBuilder, THREE.Material][] = [
     [plasterWalls, new THREE.MeshStandardMaterial({ ...plaster, vertexColors: true, roughness: 0.9 })],
     [plankWalls, new THREE.MeshStandardMaterial({ ...plank, vertexColors: true, roughness: 0.85 })],
     [brickWalls, new THREE.MeshStandardMaterial({ ...brick, vertexColors: true, roughness: 0.9 })],
-    [tileRoofs, new THREE.MeshStandardMaterial({ ...tile, vertexColors: true, roughness: 0.8 })],
-    [flatRoofs, new THREE.MeshStandardMaterial({ ...metal, vertexColors: true, roughness: 0.6, metalness: 0.3 })],
+    [tileRoofs, tileRoofMat],
+    [flatRoofs, metalRoofMat],
   ];
 
   const colliderPos: number[] = [];
@@ -970,5 +994,8 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
     colliderIndices: Uint32Array.from(colliderIdx),
     litGlass: litMat,
     windowGlow: { mat: glowMat, mesh: glowMesh },
+    setSeason: (s: SeasonAppearance) => {
+      uSnow.value = s.snow;
+    },
   };
 }

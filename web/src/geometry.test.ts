@@ -12,8 +12,8 @@ import {
   scatterInPolygon,
   SegmentSet,
   signedArea,
+  densifyPath,
 } from "./geometry";
-import { densifyPath } from "./roads";
 import type { Vec2 } from "./types";
 
 // Unit square in (x, z) with positive shoelace under our convention.

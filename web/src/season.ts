@@ -29,6 +29,11 @@ export interface SeasonAppearance {
   grassHidden: boolean;
 }
 
+/** A subsystem that repaints itself for the season (terrain, vegetation, …). */
+export interface Seasonal {
+  setSeason(s: SeasonAppearance): void;
+}
+
 /**
  * Colors chosen for central-European (Polish lowland) seasons:
  * - autumn skews to the yellow-orange of birch and maple, with a warm,

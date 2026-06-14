@@ -9,8 +9,7 @@ import { MeshStandardNodeMaterial } from "three/webgpu";
 import { attribute, cos, float, Fn, instanceIndex, materialColor, mix, normalWorld, positionLocal, positionViewDirection, sin, smoothstep, step, texture, uniform, uv, vec3 } from "three/tsl";
 import type { Vec2, WorldData } from "./types";
 import { crossedCardGeometry } from "./cards";
-import { makeRng, pointInPolygon, PolygonSet, scatterInPolygon, SegmentSet } from "./geometry";
-import { densifyPath } from "./roads";
+import { PolygonSet, SegmentSet, densifyPath, makeRng, pointInPolygon, scatterInPolygon } from "./geometry";
 import type { SeasonAppearance } from "./season";
 import { barkTexture, blossomTexture, flowerTexture, foliageTexture, grassBladeTexture, needleTexture, particleTexture, weedTexture } from "./textures";
 

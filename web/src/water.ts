@@ -8,8 +8,7 @@
 
 import * as THREE from "three";
 import type { WorldData } from "./types";
-import { buildRibbon } from "./geometry";
-import { densifyPath } from "./roads";
+import { buildRibbon, densifyPath } from "./geometry";
 import type { SeasonAppearance } from "./season";
 import { waterNormalTexture } from "./textures";
 

@@ -11,8 +11,7 @@ import { MeshStandardNodeMaterial } from "three/webgpu";
 import { cos, float, Fn, instanceIndex, positionLocal, sin, smoothstep, uniform, vec3 } from "three/tsl";
 import type { Vec2, WorldData } from "./types";
 import { crossedCardGeometry } from "./cards";
-import { buildRibbon, distSqToPolyline, makeRng, scatterInPolygon } from "./geometry";
-import { densifyPath } from "./roads";
+import { buildRibbon, densifyPath, distSqToPolyline, makeRng, scatterInPolygon } from "./geometry";
 import type { SeasonAppearance } from "./season";
 import { reedBladeTexture } from "./textures";
 

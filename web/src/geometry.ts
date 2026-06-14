@@ -194,6 +194,25 @@ export function scatterInPolygon(poly: Vec2[], spacing: number, rng: () => numbe
 }
 
 /**
+ * Subdivide a path so long straight OSM segments still follow terrain bumps.
+ * Without this a 100 m segment would be a single quad floating over dips.
+ * (Generic polyline helper — lived in roads.ts but used by ~8 modules.)
+ */
+export function densifyPath(path: Vec2[], maxStep: number): Vec2[] {
+  const out: Vec2[] = [path[0]];
+  for (let i = 1; i < path.length; i++) {
+    const [x1, z1] = path[i - 1];
+    const [x2, z2] = path[i];
+    const len = Math.hypot(x2 - x1, z2 - z1);
+    const steps = Math.max(1, Math.ceil(len / maxStep));
+    for (let s = 1; s <= steps; s++) {
+      out.push([x1 + ((x2 - x1) * s) / steps, z1 + ((z2 - z1) * s) / steps]);
+    }
+  }
+  return out;
+}
+
+/**
  * Fit an oriented rectangle to a footprint by testing each edge direction
  * and keeping the smallest-area box (rotating-calipers-lite). Returns the
  * box corners (CCW), its axes and how well the footprint fills it.

@@ -11,8 +11,7 @@
  */
 
 import * as THREE from "three";
-import { buildRibbon } from "./geometry";
-import { densifyPath } from "./roads";
+import { buildRibbon, densifyPath } from "./geometry";
 import { railBedTexture } from "./textures";
 import type { PlatformData, RailData, Vec2, WorldData } from "./types";
 

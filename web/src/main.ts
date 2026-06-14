@@ -26,7 +26,7 @@ import { buildReeds } from "./reeds";
 import { buildRoads } from "./roads";
 import { ControlPanel } from "./controls";
 import { loadManifest, resolveSlug, tileBase, worldUrl } from "./places";
-import { SEASONS, seasonForDay } from "./season";
+import { SEASONS, seasonForDay, type Seasonal } from "./season";
 import { DayNight } from "./sky";
 import { Terrain } from "./terrain";
 import type { WorldData } from "./types";
@@ -37,6 +37,50 @@ import { Weather } from "./weather";
 import { Wind } from "./wind";
 
 const PHYSICS_DT = 1 / 60;
+
+/**
+ * "📷 Render still": render one supersampled (2×) frame, downscale to a
+ * high-quality PNG and download it, then restore the live renderer/post size.
+ * Self-contained so init() doesn't carry the buffer-juggling inline.
+ */
+function makeCaptureStill(
+  renderer: WebGPURenderer,
+  post: { renderAsync(): Promise<unknown> },
+  camera: THREE.PerspectiveCamera,
+  setPostSize: (w: number, h: number) => void,
+): () => Promise<void> {
+  return async () => {
+    const ss = 2;
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const dpr = renderer.getPixelRatio();
+    renderer.setPixelRatio(1);
+    renderer.setSize(w * ss, h * ss, false);
+    setPostSize(w * ss, h * ss);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    await post.renderAsync();
+    const out = document.createElement("canvas");
+    out.width = w;
+    out.height = h;
+    const ctx = out.getContext("2d")!;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(renderer.domElement, 0, 0, w, h);
+    out.toBlob((blob) => {
+      if (!blob) return;
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `osm-explorer-${Date.now()}.png`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }, "image/png");
+    renderer.setPixelRatio(dpr);
+    renderer.setSize(w, h, false);
+    setPostSize(w, h);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+  };
+}
 
 async function init(): Promise<void> {
   // Which place are we loading? The manifest lists every prepared place; the
@@ -102,45 +146,46 @@ async function init(): Promise<void> {
 
   // --- World construction ---------------------------------------------------
   const terrain = new Terrain(world);
+  const heightAt = (x: number, z: number): number => terrain.heightAt(x, z);
   scene.add(terrain.mesh);
 
   // Distant terrain backdrop (coarse DEM ring) — older worlds omit it.
   if (world.backdrop) scene.add(buildBackdrop(world.backdrop, world.sizeMeters / 2));
 
-  const buildings = buildBuildings(world, (x, z) => terrain.heightAt(x, z));
+  const buildings = buildBuildings(world, heightAt);
   scene.add(buildings.group);
 
-  scene.add(buildRoads(world, (x, z) => terrain.heightAt(x, z)));
+  scene.add(buildRoads(world, heightAt));
 
   // Railways: ballast + rails + sleepers, platforms (station names are labels).
-  scene.add(buildRails(world, (x, z) => terrain.heightAt(x, z)));
+  scene.add(buildRails(world, heightAt));
 
-  const vegetation = buildVegetation(world, (x, z) => terrain.heightAt(x, z));
+  const vegetation = buildVegetation(world, heightAt);
   scene.add(vegetation.group);
 
   const water = buildWater(world, terrain);
   scene.add(water.group);
 
-  const reeds = buildReeds(world, (x, z) => terrain.heightAt(x, z));
+  const reeds = buildReeds(world, heightAt);
   scene.add(reeds.group);
 
   // Cemeteries: headstones + a low perimeter wall (landuse=cemetery).
-  scene.add(buildCemeteries(world, (x, z) => terrain.heightAt(x, z)));
+  scene.add(buildCemeteries(world, heightAt));
 
   // man_made landmarks (water towers, silos, chimneys, masts) + wayside POIs.
-  scene.add(buildLandmarks(world, (x, z) => terrain.heightAt(x, z)));
+  scene.add(buildLandmarks(world, heightAt));
 
   // Property boundaries: fences, walls, hedges (only walls collide).
-  const fences = buildFences(world, (x, z) => terrain.heightAt(x, z));
+  const fences = buildFences(world, heightAt);
   scene.add(fences.group);
 
   // Overhead power lines: poles + catenary wires (procedural fallback when OSM
   // maps none). Togglable in the panel.
-  const power = buildPowerLines(world, (x, z) => terrain.heightAt(x, z));
+  const power = buildPowerLines(world, heightAt);
   scene.add(power.group);
 
   // Floating place & street labels (hidden until toggled with L / panel).
-  const labels = buildLabels(world, (x, z) => terrain.heightAt(x, z));
+  const labels = buildLabels(world, heightAt);
   scene.add(labels.group);
 
   // DayNight takes the WebGPURenderer directly now (PMREM IBL capture +
@@ -155,7 +200,7 @@ async function init(): Promise<void> {
   // Warm light pools on the ground under lit windows — the "inverted shadows".
   dayNight.addNightGlow(buildings.windowGlow.mat, 0.9, buildings.windowGlow.mesh);
 
-  const lamps = buildLamps(world, (x, z) => terrain.heightAt(x, z), dayNight);
+  const lamps = buildLamps(world, heightAt, dayNight);
   scene.add(lamps.group);
 
   const weather = new Weather(scene);
@@ -222,17 +267,16 @@ async function init(): Promise<void> {
   let seasonIdx = Math.max(0, SEASONS.findIndex((s) => s.name === params.get("season")));
   let dayOfYear = params.has("date") ? parseFloat(params.get("date")!) : SEASONS[seasonIdx].dayOfYear;
   let seasonName = "summer";
+  // Subsystems that repaint on a season change (only setSeason is common across
+  // them — update/setSun/setWind signatures genuinely differ, so they stay
+  // per-subsystem in the loop).
+  const seasonal: Seasonal[] = [terrain, vegetation, water, reeds, fences, buildings];
   const applyDay = (doy: number): void => {
     dayOfYear = doy;
     const s = seasonForDay(doy);
     seasonName = s.name;
     dayNight.dayOfYear = doy;
-    terrain.setSeason(s);
-    vegetation.setSeason(s);
-    water.setSeason(s);
-    reeds.setSeason(s);
-    fences.setSeason(s);
-    buildings.setSeason(s);
+    for (const sub of seasonal) sub.setSeason(s);
   };
   applyDay(dayOfYear);
 
@@ -362,37 +406,7 @@ async function init(): Promise<void> {
   // Supersampled PNG capture: render the post chain at 2x the window, downscale
   // into a 2D canvas (clean AA), and download. The loop pauses rendering while
   // `capturing` so the renderer isn't resized out from under an in-flight frame.
-  const captureStill = async (): Promise<void> => {
-    const ss = 2;
-    const w = window.innerWidth;
-    const h = window.innerHeight;
-    const dpr = renderer.getPixelRatio();
-    renderer.setPixelRatio(1);
-    renderer.setSize(w * ss, h * ss, false);
-    setPostSize(w * ss, h * ss);
-    camera.aspect = w / h;
-    camera.updateProjectionMatrix();
-    await post.renderAsync();
-    const out = document.createElement("canvas");
-    out.width = w;
-    out.height = h;
-    const ctx = out.getContext("2d")!;
-    ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(renderer.domElement, 0, 0, w, h);
-    out.toBlob((blob) => {
-      if (!blob) return;
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = `osm-explorer-${Date.now()}.png`;
-      a.click();
-      URL.revokeObjectURL(a.href);
-    }, "image/png");
-    renderer.setPixelRatio(dpr);
-    renderer.setSize(w, h, false);
-    setPostSize(w, h);
-    camera.aspect = w / h;
-    camera.updateProjectionMatrix();
-  };
+  const captureStill = makeCaptureStill(renderer, post, camera, setPostSize);
 
   renderer.setAnimationLoop(() => {
     const now = performance.now();

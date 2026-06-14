@@ -6,8 +6,7 @@
 
 import * as THREE from "three";
 import type { Vec2, WorldData } from "./types";
-import { makeRng, scatterInPolygon } from "./geometry";
-import { densifyPath } from "./roads";
+import { densifyPath, makeRng, scatterInPolygon } from "./geometry";
 
 const HEADSTONE_SPACING = 2.6; // metres between graves
 const MAX_HEADSTONES = 8000;

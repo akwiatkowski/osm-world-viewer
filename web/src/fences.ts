@@ -12,8 +12,7 @@
  */
 
 import * as THREE from "three";
-import { buildRibbon, polygonCentroid } from "./geometry";
-import { densifyPath } from "./roads";
+import { buildRibbon, densifyPath, polygonCentroid } from "./geometry";
 import type { SeasonAppearance } from "./season";
 import type { BarrierData, WorldData } from "./types";
 

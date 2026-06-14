@@ -6,7 +6,7 @@
 
 import * as THREE from "three";
 import type { WorldData } from "./types";
-import { buildRibbon } from "./geometry";
+import { buildRibbon, densifyPath } from "./geometry";
 import { asphaltTexture, gravelTexture } from "./textures";
 
 /** Road surface sits this far above terrain — also the curb depth (the road is a
@@ -54,24 +54,6 @@ function appendRibbon(target: RibbonTarget, path: [number, number][], width: num
       target.indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
     }
   }
-}
-
-/**
- * Subdivide a path so long straight OSM segments still follow terrain bumps.
- * Without this a 100 m segment would be a single quad floating over dips.
- */
-export function densifyPath(path: [number, number][], maxStep: number): [number, number][] {
-  const out: [number, number][] = [path[0]];
-  for (let i = 1; i < path.length; i++) {
-    const [x1, z1] = path[i - 1];
-    const [x2, z2] = path[i];
-    const len = Math.hypot(x2 - x1, z2 - z1);
-    const steps = Math.max(1, Math.ceil(len / maxStep));
-    for (let s = 1; s <= steps; s++) {
-      out.push([x1 + ((x2 - x1) * s) / steps, z1 + ((z2 - z1) * s) / steps]);
-    }
-  }
-  return out;
 }
 
 export function buildRoads(world: WorldData, heightAt: (x: number, z: number) => number): THREE.Group {

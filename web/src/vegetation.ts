@@ -149,7 +149,7 @@ function addVegShader(
   // points surface→camera and aligns with the sun's travel dir in that case.
   if (backlit) {
     mat.emissiveNode = Fn(() => {
-      const bl = positionViewDirection.dot(uniforms.uSunDirView).clamp(0.0, 1.0).pow(3.0);
+      const bl = positionViewDirection.dot(uniforms.uSunDirView).clamp(0.0, 1.0).pow(4.0);
       return uniforms.uSunColor.mul(uniforms.uBacklit.mul(bl));
     })();
   }
@@ -698,7 +698,11 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     color: 0x4e7a3a,
     roughness: 0.9,
   });
-  const needleMat = new MeshStandardNodeMaterial({ color: 0x2e5230, roughness: 0.9, flatShading: true });
+  // No flatShading: on a node material with our sway positionNode, flatShading's
+  // derivative (dpdx/dpdy) flat-normal gets hoisted into the vertex stage, which
+  // WGSL rejects (derivatives are fragment-only). Smooth-shaded cones are fine —
+  // the needle-card overlay carries the close-up detail.
+  const needleMat = new MeshStandardNodeMaterial({ color: 0x2e5230, roughness: 0.9 });
   // Conifer needle-card foliage layered over the solid cones — alpha-tested
   // sprigs that give evergreens close-up needle detail instead of plastic cones.
   const needleMap = needleTexture();
@@ -1092,7 +1096,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     map: grassBladeTexture(),
     alphaTest: 0.5,
     side: THREE.DoubleSide,
-    roughness: 0.9,
+    roughness: 1.0, // fully matte — the restored IBL gave grass a wet specular sheen
   });
   addVegShader(grassMat, uniforms, 0.12, 0.6, false, false, false);
 
@@ -1388,7 +1392,10 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     setSun(dirView: THREE.Vector3, color: THREE.Color, strength: number) {
       uniforms.uSunDirView.value.copy(dirView);
       uniforms.uSunColor.value.copy(color);
-      uniforms.uBacklit.value = strength * 0.7;
+      // 0.22 (was 0.7): the WebGPU node pipeline + node bloom made the old value
+      // wash the whole sunward canopy to sun-colour. This keeps it a subtle rim and
+      // below the bloom threshold (no longer blooms the leaves to tan).
+      uniforms.uBacklit.value = strength * 0.22;
     },
     setWind(dir: THREE.Vector2, strength: number) {
       uniforms.uWindDir.value.copy(dir);

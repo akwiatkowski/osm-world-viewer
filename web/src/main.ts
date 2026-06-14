@@ -12,7 +12,7 @@ import * as THREE from "three";
 import { WebGPURenderer } from "three/webgpu";
 import { buildBackdrop } from "./backdrop";
 import { buildBuildings } from "./buildings";
-import type { LookMode } from "./effects";
+import { createPost, type LookMode } from "./effects";
 import { buildFences } from "./fences";
 import { buildLabels } from "./labels";
 import { buildLamps } from "./lamps";
@@ -187,15 +187,9 @@ async function init(): Promise<void> {
   if (params.has("pitch")) player.pitch = parseFloat(params.get("pitch")!);
 
   // --- Post + HUD ---------------------------------------------------------------
-  // The pmndrs/postprocessing composer (AO + bloom + god rays + grade + ACES) is
-  // WebGL/EffectComposer-only and has been removed. The node post chain that
-  // replaces it lands in Phase 3 (ADR-12); until then the scene renders directly
-  // and the look/quality hooks are no-ops (the panel still toggles them, no-op).
-  const noop = (): void => {};
-  const setLook: (m: LookMode) => void = noop;
-  const setAO: (b: boolean) => void = noop;
-  const setBloom: (v: number) => void = noop;
-  const setGodRays: (b: boolean) => void = noop;
+  // WebGPU node post chain (ADR-12 Phase 3): bloom + color grade + vignette + ACES.
+  // God rays were dropped (no node equivalent); AO is Stage 2 (setAO is a stub).
+  const { post, setLook, setAO, setBloom, setGodRays, setSize: setPostSize } = createPost(renderer, scene, camera);
   const hud = new Hud();
 
   // --- Time of day state ----------------------------------------------------------
@@ -276,6 +270,7 @@ async function init(): Promise<void> {
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
     renderer.setSize(window.innerWidth, window.innerHeight);
+    setPostSize(window.innerWidth, window.innerHeight);
   };
   window.addEventListener("resize", () => pendingGpuOps.push(resize));
 
@@ -462,7 +457,8 @@ async function init(): Promise<void> {
     // submit (and frames don't pile up when the GPU is slow).
     if (!frameInFlight) {
       frameInFlight = true;
-      renderer.renderAsync(scene, camera).finally(() => {
+      // Render through the node post chain (scene pass + bloom/grade/vignette/ACES).
+      post.renderAsync().finally(() => {
         frameInFlight = false;
       });
     }

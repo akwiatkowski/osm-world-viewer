@@ -878,23 +878,29 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
     opacity: 0, // DayNight ramps this with nightFactor
     blending: THREE.AdditiveBlending,
     depthWrite: false,
-    fog: true, // distant pools dissolve into night haze
+    // fog OFF: fogging an ADDITIVE quad adds the grey night-fog colour across the
+    // whole quad rectangle (the rectangular artifacts on the ground when moving).
+    // Additive pools fade naturally via opacity/distance instead.
+    fog: false,
   });
   // Plane laid flat (normal +Y) and elongated along the facade normal so the
   // pool stretches away from the wall; the texture's bright spot sits at the
   // near (sill) end and tails off into the yard.
-  const glowGeo = new THREE.PlaneGeometry(3.2, 5.0);
+  // Larger pool so the spill reads as soft atmospheric light over a big patch of
+  // ground (the texture fades to 0 well inside, so the bigger quad stays soft).
+  const glowGeo = new THREE.PlaneGeometry(6.5, 11.0);
   glowGeo.rotateX(-Math.PI / 2);
   const glowMesh = new THREE.InstancedMesh(glowGeo, glowMat, glowSlots.length);
   glowMesh.frustumCulled = false; // tile-spanning instances; geometry bounds would mis-cull
   glowMesh.renderOrder = 2; // after opaque ground + cloud-shadow shader
   glowSlots.forEach((w, i) => {
     const gy = heightAt(w.x, w.z);
-    // Centre pushed ~1.6 m out from the wall + a touch of size jitter so rows
-    // of identical windows don't stamp identical pools.
+    // Centre pushed ~3.5 m out (the larger 11 m quad's bright spot must still land
+    // at the wall) + a touch of size jitter so rows of identical windows don't
+    // stamp identical pools.
     const scale = 0.85 + rng() * 0.4;
     q.setFromAxisAngle(yAxis, Math.atan2(w.nx, w.nz));
-    m.compose(v.set(w.x + w.nx * 1.6, gy + 0.08, w.z + w.nz * 1.6), q, s.set(scale, 1, scale));
+    m.compose(v.set(w.x + w.nx * 3.5, gy + 0.08, w.z + w.nz * 3.5), q, s.set(scale, 1, scale));
     glowMesh.setMatrixAt(i, m);
   });
   s.set(1, 1, 1);

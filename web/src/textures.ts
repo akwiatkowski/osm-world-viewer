@@ -847,12 +847,16 @@ export function windowGlowTexture(): THREE.Texture {
   const size = 128;
   const [canvas, ctx] = makeCanvas(size);
   const cx = size / 2;
-  const cy = size * 0.32;
-  const r = size * 0.62;
+  const cy = size * 0.2; // bright spot near the wall (top); the pool tails downward
+  // r = 0.5*size so the gradient reaches 0 AT the side edges (cx is 0.5*size from
+  // them) and well before the far edge — no hard rectangular cut-off. A long, soft
+  // multi-stop falloff so the pool spreads subtly far across the ground.
+  const r = size * 0.5;
   const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
   grad.addColorStop(0.0, "rgba(255,255,255,1)");
-  grad.addColorStop(0.35, "rgba(255,255,255,0.55)");
-  grad.addColorStop(0.7, "rgba(255,255,255,0.16)");
+  grad.addColorStop(0.22, "rgba(255,255,255,0.62)");
+  grad.addColorStop(0.45, "rgba(255,255,255,0.3)");
+  grad.addColorStop(0.7, "rgba(255,255,255,0.1)");
   grad.addColorStop(1.0, "rgba(255,255,255,0)");
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, size, size);

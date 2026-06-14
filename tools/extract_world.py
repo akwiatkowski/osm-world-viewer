@@ -698,6 +698,7 @@ class WorldHandler(osmium.SimpleHandler):
         self.rails = []        # railway=rail/... ways (track)
         self.stations = []     # railway=station/halt nodes (named points)
         self.platforms = []    # railway=platform ways/areas
+        self.tree_rows = []    # natural=tree_row lines (rows of trees)
 
     def node(self, n):
         tags = dict(n.tags)
@@ -738,6 +739,9 @@ class WorldHandler(osmium.SimpleHandler):
             return
         if rw == "platform" or tags.get("public_transport") == "platform":
             self.platforms.append({"coords": coords, "tags": tags})
+            return
+        if tags.get("natural") == "tree_row":
+            self.tree_rows.append({"coords": coords, "tags": tags})
             return
         kind = area_kind(tags)
         if kind and len(coords) >= 3:
@@ -1005,6 +1009,7 @@ def build_world(cfg, osm, heights, cols, rows, center_elev, backdrop=None, parce
         "platforms": platforms,
         "trees": [[round(x, 2), round(z, 2)] for x, z in
                   (latlon_to_local(la, lo, lat, lon) for la, lo in osm.trees)],
+        "treeRows": [to_local_path(t["coords"], lat, lon) for t in getattr(osm, "tree_rows", [])],
         "lamps": [[round(x, 2), round(z, 2)] for x, z in
                   (latlon_to_local(la, lo, lat, lon) for la, lo in osm.lamps)],
     }

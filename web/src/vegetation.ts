@@ -9,6 +9,7 @@ import { MeshStandardNodeMaterial } from "three/webgpu";
 import { attribute, cos, float, Fn, instanceIndex, materialColor, mix, normalWorld, positionLocal, positionViewDirection, sin, smoothstep, step, texture, uniform, uv, vec3 } from "three/tsl";
 import type { Vec2, WorldData } from "./types";
 import { distSqToSegment, makeRng, pointInPolygon, polygonBounds, scatterInPolygon } from "./geometry";
+import { densifyPath } from "./roads";
 import type { SeasonAppearance } from "./season";
 import { barkTexture, blossomTexture, flowerTexture, foliageTexture, grassBladeTexture, needleTexture, particleTexture, weedTexture } from "./textures";
 
@@ -631,6 +632,14 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   }
   for (const [x, z] of world.trees) {
     if (plantable(x, z)) treeSpots.push({ x, z, kind: treeRowKind() });
+  }
+  // Trees planted along natural=tree_row lines (rows beside roads/fields) —
+  // densified to ~6 m spacing so the row reads as a regular planting.
+  for (const row of world.treeRows ?? []) {
+    if (row.length < 2) continue;
+    for (const [x, z] of densifyPath(row, 6)) {
+      if (plantable(x, z)) treeSpots.push({ x, z, kind: treeRowKind() });
+    }
   }
   // A few scattered field trees outside forests keep open areas alive.
   for (const grassPoly of world.grass) {

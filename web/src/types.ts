@@ -123,6 +123,8 @@ export interface WorldData {
   wetlands: Vec2[][];
   waterways: WaterwayData[];
   trees: Vec2[];
+  /** natural=tree_row lines — trees planted along them (older worlds omit it). */
+  treeRows?: Vec2[][];
   lamps: Vec2[];
   /** barrier=fence/wall/hedge lines (older worlds omit it). */
   barriers?: BarrierData[];

@@ -71,6 +71,26 @@ async function init(): Promise<void> {
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   document.body.appendChild(renderer.domElement);
 
+  // WebGPU resource mutations (renderer resize, shadow-map realloc, PMREM env
+  // capture) MUST NOT run mid-frame: destroying a texture/target while an
+  // unawaited renderAsync from the previous frame still references it crashes the
+  // device. Queue them here; the loop drains them only when no frame is in flight.
+  // `frameInFlight` also serializes rendering so frames never overlap. (WebGL
+  // tolerated mid-frame disposal; WebGPU does not.) Declared up here so the
+  // DayNight env-capture callback below can enqueue into it.
+  const pendingGpuOps: Array<() => void> = [];
+  let frameInFlight = false;
+
+  // IBL is captured ONCE, then static. PMREM.fromScene is a synchronous GPU pass
+  // (cube render + prefilter, no async variant) — it stalls the whole frame for
+  // ~a second every time it runs, which is far too visible to do at runtime. So
+  // we capture a single env map on the first dirty (during load, where the hitch
+  // is hidden) and never re-capture. Reflections are subtle, so a fixed sky env
+  // (vs one tracking the sun) is barely perceptible. The capture still runs only
+  // when no frame is in flight (it disposes/allocates a render target).
+  let envDirty = false;
+  let envCaptured = false;
+
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 5000);
 
@@ -111,10 +131,13 @@ async function init(): Promise<void> {
   const labels = buildLabels(world, (x, z) => terrain.heightAt(x, z));
   scene.add(labels.group);
 
-  // DayNight only touches renderer.toneMappingExposure now (its GLSL Sky + PMREM
-  // IBL were removed in Phase 0), so the cast to the WebGLRenderer-typed param is
-  // safe — WebGPURenderer has toneMappingExposure.
-  const dayNight = new DayNight(scene, renderer as unknown as THREE.WebGLRenderer, world.lat);
+  // DayNight takes the WebGPURenderer directly now (PMREM IBL capture +
+  // toneMappingExposure both need it). onEnvDirty just FLAGS the env dirty; the
+  // loop debounces + runs captureEnvironment at a frame-safe point (it disposes
+  // the previous env target, which is illegal mid-submit on WebGPU).
+  const dayNight = new DayNight(scene, renderer, world.lat, () => {
+    envDirty = true;
+  });
   // High enough to cross bloom's 1.0 luminance threshold at night exposure.
   dayNight.addNightEmissive(buildings.litGlass, 3.5);
   // Warm light pools on the ground under lit windows — the "inverted shadows".
@@ -249,15 +272,6 @@ async function init(): Promise<void> {
     );
   });
 
-  // WebGPU resource mutations (renderer resize, shadow-map realloc) MUST NOT run
-  // mid-frame: destroying a texture/target while an unawaited renderAsync from the
-  // previous frame still references it crashes the device ("Destroyed texture used
-  // in a submit" -> freeze). Queue them here; the loop drains them only when no
-  // frame is in flight. `frameInFlight` also serializes rendering so frames never
-  // overlap. (WebGL tolerated mid-frame disposal; WebGPU does not.)
-  const pendingGpuOps: Array<() => void> = [];
-  let frameInFlight = false;
-
   const resize = (): void => {
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
@@ -347,14 +361,26 @@ async function init(): Promise<void> {
   const sunTravelView = new THREE.Vector3(); // sun→scene direction, view space
 
   renderer.setAnimationLoop(() => {
-    // Apply queued GPU-resource changes (DPR/resize/shadow realloc) only when no
-    // frame is in flight — a safe point where no submit references the resources.
-    if (!frameInFlight && pendingGpuOps.length > 0) {
-      for (const op of pendingGpuOps) op();
-      pendingGpuOps.length = 0;
+    const now = performance.now();
+
+    // Apply queued GPU-resource changes (DPR/resize/shadow realloc) + the debounced
+    // IBL re-capture only when no frame is in flight — a safe point where no submit
+    // references the resources.
+    if (!frameInFlight) {
+      if (pendingGpuOps.length > 0) {
+        for (const op of pendingGpuOps) op();
+        pendingGpuOps.length = 0;
+      }
+      // Capture the env map ONCE (first dirty, during load) then never again —
+      // PMREM stalls the frame ~1s, unacceptable at runtime. Static env reflects
+      // a fixed sky; fine because reflections are subtle.
+      if (envDirty && !envCaptured) {
+        dayNight.captureEnvironment();
+        envDirty = false;
+        envCaptured = true;
+      }
     }
 
-    const now = performance.now();
     // Clamp huge gaps (tab switch) so physics doesn't spiral.
     const dt = Math.min(0.1, (now - last) / 1000);
     last = now;

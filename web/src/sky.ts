@@ -11,7 +11,7 @@
  */
 
 import * as THREE from "three";
-import { MeshBasicNodeMaterial } from "three/webgpu";
+import { MeshBasicNodeMaterial, PMREMGenerator, WebGPURenderer } from "three/webgpu";
 import { Fn, uniform, positionLocal, mix, smoothstep } from "three/tsl";
 import { makeRng } from "./geometry";
 import { sunPosition, sunWorldDirection } from "./solar";
@@ -78,6 +78,19 @@ export class DayNight {
   private readonly uSunCol = uniform(new THREE.Color(0xfff4e0));
   private readonly uSunInt = uniform(1);
 
+  // --- IBL (ADR-12 Phase 1b) ----------------------------------------------
+  // Environment reflections from the node sky, captured with the WebGPU
+  // PMREMGenerator. A tiny sky sphere (same material — color is direction-only)
+  // lives in its own scene so PMREM captures ONLY the sky, not the world. The
+  // capture + the dispose of the previous target are GPU-resource mutations, so
+  // they run via onEnvDirty -> the main loop's frame-safe queue, throttled to
+  // noticeable sun moves (PMREM is expensive).
+  private readonly pmrem: PMREMGenerator;
+  private readonly envScene: THREE.Scene;
+  private envTarget: { texture: THREE.Texture; dispose(): void } | null = null;
+  private lastEnvElevation = Infinity;
+  private lastEnvOvercast = Infinity;
+
   private readonly stars: THREE.Points;
   private readonly starsMat: THREE.PointsMaterial;
   private readonly clouds: THREE.Mesh;
@@ -97,9 +110,13 @@ export class DayNight {
 
   constructor(
     private readonly scene: THREE.Scene,
-    private readonly renderer: THREE.WebGLRenderer,
+    private readonly renderer: WebGPURenderer,
     /** Site latitude in degrees — solar geometry depends on it. */
     private readonly latitude: number,
+    /** Called when the sky changed enough to warrant re-capturing the IBL env.
+     *  The caller routes this through the loop's frame-safe queue, then invokes
+     *  captureEnvironment() at a point where no GPU submit is in flight. */
+    private readonly onEnvDirty: () => void,
   ) {
     // --- Node sky dome (ADR-12 Phase 1) ----------------------------------
     // A large BackSide sphere centred on the player. The dome only translates
@@ -131,6 +148,13 @@ export class DayNight {
     this.skyDome.frustumCulled = false;
     this.skyDome.renderOrder = -2; // behind the cloud sheet (-1) and the world
     scene.add(this.skyDome);
+
+    // IBL source: a small sky sphere (same material — its color depends only on
+    // direction, so radius is irrelevant) in a private scene PMREM captures. Kept
+    // out of the main scene so the env map is the sky alone, not the world.
+    this.envScene = new THREE.Scene();
+    this.envScene.add(new THREE.Mesh(new THREE.SphereGeometry(10, 32, 16), skyMat));
+    this.pmrem = new PMREMGenerator(renderer);
 
     this.sun = new THREE.DirectionalLight(0xfff3e0, 3);
     this.sun.castShadow = true;
@@ -431,8 +455,27 @@ export class DayNight {
     this.sunMesh.visible = elevDeg > -1 && overcast < 0.6;
     (this.sunMesh.material as THREE.MeshBasicMaterial).color.copy(this.sun.color);
 
-    // Environment (IBL) is rebuilt as a node environment in Phase 1 (ADR-12);
-    // the PMREM-from-sky capture that lived here is removed. environmentIntensity
-    // is still set above so the node IBL slots straight back in.
+    // Environment (IBL): re-capture only when the sun moved noticeably or the
+    // cloud cover changed — PMREM is expensive. The actual capture is deferred to
+    // a frame-safe point (it disposes the previous target, which must not happen
+    // mid-submit), so we just flag it dirty here.
+    if (Math.abs(elevDeg - this.lastEnvElevation) > 1.5 || Math.abs(overcast - this.lastEnvOvercast) > 0.2) {
+      this.lastEnvElevation = elevDeg;
+      this.lastEnvOvercast = overcast;
+      this.onEnvDirty();
+    }
+  }
+
+  /**
+   * Re-capture the sky into the scene environment map (IBL). MUST be called at a
+   * frame-safe point (no GPU submit in flight) — it disposes the previous render
+   * target, illegal mid-submit on WebGPU. The caller (main loop) drains this via
+   * its deferred-GPU-op queue. The sky material's uniforms are already current,
+   * so PMREM captures the sky as it looks this frame.
+   */
+  captureEnvironment(): void {
+    this.envTarget?.dispose();
+    this.envTarget = this.pmrem.fromScene(this.envScene, 0.04);
+    this.scene.environment = this.envTarget.texture;
   }
 }

@@ -7,10 +7,10 @@
  */
 
 import * as THREE from "three";
-import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { MeshStandardNodeMaterial } from "three/webgpu";
 import { cos, float, Fn, instanceIndex, positionLocal, sin, smoothstep, uniform, vec3 } from "three/tsl";
 import type { Vec2, WorldData } from "./types";
+import { crossedCardGeometry } from "./cards";
 import { buildRibbon, distSqToPolyline, makeRng, scatterInPolygon } from "./geometry";
 import { densifyPath } from "./roads";
 import type { SeasonAppearance } from "./season";
@@ -40,17 +40,6 @@ export interface ReedsResult {
   group: THREE.Group;
   update(time: number): void;
   setSeason(s: SeasonAppearance): void;
-}
-
-/** Crossed-quad card, base at y=0, top at y=1 (scaled per instance). */
-function reedGeometry(): THREE.BufferGeometry {
-  const a = new THREE.PlaneGeometry(1, 1);
-  a.translate(0, 0.5, 0);
-  const b = a.clone();
-  b.rotateY(Math.PI / 2);
-  // mergeGeometries keeps the PlaneGeometry UVs (unlike the manual merge in
-  // vegetation.ts), so the reed texture maps correctly with v=0 at the base.
-  return mergeGeometries([a, b]);
 }
 
 export function buildReeds(world: WorldData, heightAt: (x: number, z: number) => number): ReedsResult {
@@ -125,7 +114,7 @@ export function buildReeds(world: WorldData, heightAt: (x: number, z: number) =>
     return vec3(p.x.add(dx), p.y, p.z.add(dz));
   })();
 
-  const mesh = new THREE.InstancedMesh(reedGeometry(), mat, spots.length);
+  const mesh = new THREE.InstancedMesh(crossedCardGeometry(), mat, spots.length);
   const m = new THREE.Matrix4();
   const q = new THREE.Quaternion();
   const yAxis = new THREE.Vector3(0, 1, 0);

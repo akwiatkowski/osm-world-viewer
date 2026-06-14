@@ -8,6 +8,7 @@ import * as THREE from "three";
 import { MeshStandardNodeMaterial } from "three/webgpu";
 import { attribute, cos, float, Fn, instanceIndex, materialColor, mix, normalWorld, positionLocal, positionViewDirection, sin, smoothstep, step, texture, uniform, uv, vec3 } from "three/tsl";
 import type { Vec2, WorldData } from "./types";
+import { crossedCardGeometry } from "./cards";
 import { makeRng, pointInPolygon, PolygonSet, scatterInPolygon, SegmentSet } from "./geometry";
 import { densifyPath } from "./roads";
 import type { SeasonAppearance } from "./season";
@@ -495,25 +496,6 @@ function makeSkeletonVariants(rng: () => number, o: SkeletonOpts, count: number)
   return out;
 }
 
-/** Two crossed quads, base at y=0, top at y=1 (scaled per instance). */
-function grassGeometry(): THREE.BufferGeometry {
-  const a = new THREE.PlaneGeometry(1, 1);
-  a.translate(0, 0.5, 0);
-  const b = a.clone();
-  b.rotateY(Math.PI / 2);
-  const merged = mergeGeoms([a, b]);
-  // mergeGeoms drops UVs; rebuild them (two quads, 12 verts non-indexed).
-  const p = merged.getAttribute("position");
-  const uvs = new Float32Array(p.count * 2);
-  for (let i = 0; i < p.count; i++) {
-    // x or z spans [-0.5, 0.5] depending on the quad; y spans [0, 1].
-    const u = (Math.abs(p.getX(i)) > Math.abs(p.getZ(i)) ? p.getX(i) : p.getZ(i)) + 0.5;
-    uvs[i * 2] = u;
-    uvs[i * 2 + 1] = p.getY(i);
-  }
-  merged.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
-  return merged;
-}
 
 /**
  * Walk a regular grid over a polygon, aligned to its LONGEST edge (so orchard
@@ -1140,7 +1122,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   let grassMesh: THREE.InstancedMesh | null = null;
   if (tufts.length > 0) {
     const c = new THREE.Color();
-    grassMesh = placeInstances(grassGeometry(), grassMat, tufts.length, (i) => {
+    grassMesh = placeInstances(crossedCardGeometry(), grassMat, tufts.length, (i) => {
       const [x, z] = tufts[i];
       const yaw = rng() * Math.PI;
       // Mown lawn: shorter, slightly narrower blades; meadow/other: tall.
@@ -1167,7 +1149,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   let flowerMesh: THREE.InstancedMesh | null = null;
   if (flowerSpots.length > 0) {
     const c = new THREE.Color();
-    flowerMesh = placeInstances(grassGeometry(), flowerMat, flowerSpots.length, (i) => {
+    flowerMesh = placeInstances(crossedCardGeometry(), flowerMat, flowerSpots.length, (i) => {
       const f = flowerSpots[i];
       const yaw = rng() * Math.PI;
       const sz = 0.22 + rng() * 0.16;
@@ -1247,7 +1229,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   let weedMesh: THREE.InstancedMesh | null = null;
   if (weedSpots.length > 0) {
     const c = new THREE.Color();
-    weedMesh = placeInstances(grassGeometry(), weedMat, weedSpots.length, (i) => {
+    weedMesh = placeInstances(crossedCardGeometry(), weedMat, weedSpots.length, (i) => {
       const [x, z] = weedSpots[i];
       const yaw = rng() * Math.PI;
       const w = 0.4 + rng() * 0.3;

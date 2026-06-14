@@ -4,10 +4,28 @@
  */
 
 import * as THREE from "three";
+import { MeshStandardNodeMaterial } from "three/webgpu";
+import { attribute, float, floor, Fn, fract, mix, positionWorld, sin, smoothstep, texture, uniform, uv, vec2, vec3 } from "three/tsl";
+import type { Node, ShaderNodeObject } from "three/tsl";
 import type { Vec2, WaterwayData, WorldData } from "./types";
 import { distSqToPolyline, makeRng, pointInPolygon, polygonBounds } from "./geometry";
 import type { SeasonAppearance } from "./season";
 import { groundMaps } from "./textures";
+
+// Cheap 2-octave value noise (ported verbatim from the old GLSL ground patch so
+// the anti-tiling / forest-floor / cloud-shadow look is unchanged). Hash +
+// bilinear interpolation with a smoothstep fade.
+const csHash = Fn(([p]: [ShaderNodeObject<Node>]) => fract(sin(p.dot(vec2(127.1, 311.7))).mul(43758.5453)));
+const csNoise = Fn(([p]: [ShaderNodeObject<Node>]) => {
+  const i = floor(p);
+  const f = fract(p);
+  const u = f.mul(f).mul(float(3.0).sub(f.mul(2.0))); // f*f*(3-2f)
+  const a = csHash(i);
+  const b = csHash(i.add(vec2(1, 0)));
+  const c = csHash(i.add(vec2(0, 1)));
+  const d = csHash(i.add(vec2(1, 1)));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+});
 
 /** How far below the surrounding bank a pond bed sits (meters). */
 const WATER_BED_DEPTH = 1.2;
@@ -48,15 +66,14 @@ export class Terrain {
    */
   readonly waterLevels: (number | null)[];
 
-  /** Season + cloud-shadow uniforms shared with the ground shader patch. */
-  private readonly seasonUniforms = {
-    uSnow: { value: 0 },
-    uGroundTint: { value: new THREE.Color(1, 1, 1) },
-    /** Cloud-shadow darkening strength (0 = off; day-/weather-/panel-gated). */
-    uCloudShadow: { value: 0 },
-    /** Scroll offset for the cloud-shadow noise — shares the cloud drift. */
-    uCloudShadowOffset: { value: new THREE.Vector2() },
-  };
+  /** Season + cloud-shadow uniform nodes driving the ground colorNode (ADR-12
+   *  Phase 2). setSeason / setCloudShadow write their `.value`. */
+  private readonly uSnow = uniform(0);
+  private readonly uGroundTint = uniform(new THREE.Color(1, 1, 1));
+  /** Cloud-shadow darkening strength (0 = off; day-/weather-/panel-gated). */
+  private readonly uCloudShadow = uniform(0);
+  /** Scroll offset for the cloud-shadow noise — shares the cloud drift. */
+  private readonly uCloudShadowOffset = uniform(new THREE.Vector2());
 
   constructor(world: WorldData) {
     const t = world.terrain;
@@ -279,14 +296,16 @@ export class Terrain {
     geo.computeVertexNormals();
 
     const ground = groundMaps();
-    const mat = new THREE.MeshStandardMaterial({
-      map: ground.map,
+    // colorNode handles albedo (map sampled with the scaled UV) + vertex color +
+    // all the season/landuse/cloud-shadow modulation, so `map` and vertexColors
+    // are NOT set on the material (colorNode replaces them). normalMap stays
+    // native (subtle surface detail).
+    const mat = new MeshStandardNodeMaterial({
       normalMap: ground.normalMap,
-      vertexColors: true,
       roughness: 0.95,
       metalness: 0,
     });
-    this.patchSeasonShader(mat);
+    mat.colorNode = this.groundColorNode(ground.map);
 
     const mesh = new THREE.Mesh(geo, mat);
     mesh.receiveShadow = true;
@@ -295,90 +314,47 @@ export class Terrain {
   }
 
   /**
-   * Inject a season tint into the ground material: a multiplicative color
-   * (warm in autumn, fresh in spring) and a blend toward snow-white driven
-   * by {@link seasonUniforms}. The tile is a near-flat lowland heightfield,
-   * so snow is applied uniformly rather than slope-masked.
+   * Ground albedo as a TSL colorNode (ADR-12 Phase 2 — replaces the old
+   * onBeforeCompile patch). Samples the albedo map with the scaled UV (the map's
+   * repeat = 1/8, applied manually since node `texture()` doesn't auto-apply the
+   * texture matrix), multiplies the landuse vertex color, then layers the season
+   * tint, anti-tiling wave, per-landuse character (furrows/forest-floor/lawn),
+   * snow, and drifting cloud shadow. World XZ (positionWorld.xz) anchors the
+   * noise so cloud shadows drift over the ground, not with the camera.
    */
-  private patchSeasonShader(mat: THREE.MeshStandardMaterial): void {
-    mat.customProgramCacheKey = () => "terrain-season-cloudshadow";
-    mat.onBeforeCompile = (shader) => {
-      shader.uniforms.uSnow = this.seasonUniforms.uSnow;
-      shader.uniforms.uGroundTint = this.seasonUniforms.uGroundTint;
-      shader.uniforms.uCloudShadow = this.seasonUniforms.uCloudShadow;
-      shader.uniforms.uCloudShadowOffset = this.seasonUniforms.uCloudShadowOffset;
+  private groundColorNode(map: THREE.Texture) {
+    const rep = map.repeat;
+    return Fn(() => {
+      const albedo = texture(map, uv().mul(vec2(rep.x, rep.y))).rgb;
+      const vcol = attribute("color", "vec3");
+      const lu = attribute("aLanduse", "float");
+      const xz = positionWorld.xz;
 
-      // Carry world XZ to the fragment shader so cloud shadows are anchored in
-      // the world (they drift over the ground, not with the camera).
-      shader.vertexShader = shader.vertexShader
-        .replace(
-          "#include <common>",
-          "#include <common>\nvarying vec2 vCloudXZ;\nattribute float aLanduse;\nvarying float vLanduse;",
-        )
-        .replace(
-          "#include <begin_vertex>",
-          `#include <begin_vertex>
-          vCloudXZ = (modelMatrix * vec4(transformed, 1.0)).xz;
-          vLanduse = aLanduse;`,
-        );
+      let c: ShaderNodeObject<Node> = albedo.mul(vcol).mul(this.uGroundTint);
+      // Anti-tiling: a broad ~80 m brightness wave breaks up the 8 m albedo tile.
+      c = c.mul(float(0.88).add(csNoise(xz.mul(0.013).add(17.0)).mul(0.24)));
 
-      shader.fragmentShader = shader.fragmentShader
-        .replace(
-          "#include <common>",
-          `#include <common>
-          uniform float uSnow;
-          uniform vec3 uGroundTint;
-          uniform float uCloudShadow;
-          uniform vec2 uCloudShadowOffset;
-          varying vec2 vCloudXZ;
-          varying float vLanduse;
-          // Cheap 2-octave value noise for soft, broad cloud-shadow patches.
-          float csHash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-          float csNoise(vec2 p){
-            vec2 i = floor(p); vec2 f = fract(p);
-            vec2 u = f * f * (3.0 - 2.0 * f);
-            float a = csHash(i), b = csHash(i + vec2(1.0, 0.0));
-            float c = csHash(i + vec2(0.0, 1.0)), d = csHash(i + vec2(1.0, 1.0));
-            return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-          }`,
-        )
-        .replace(
-          "#include <color_fragment>",
-          `#include <color_fragment>
-          diffuseColor.rgb *= uGroundTint;
-          // Anti-tiling: a broad ~80 m brightness wave breaks up the 8 m albedo
-          // tile so open fields stop reading as a hard grid.
-          diffuseColor.rgb *= 0.88 + 0.24 * csNoise(vCloudXZ * 0.013 + 17.0);
-          {
-            // Per-landuse character (procedural, no extra texture samples).
-            // vLanduse interpolates across field edges -> soft natural seams.
-            float farmMask = 1.0 - smoothstep(0.4, 1.2, abs(vLanduse - 2.0));
-            float forestMask = 1.0 - smoothstep(0.4, 1.2, abs(vLanduse - 1.0));
-            // Ploughed farmland: parallel ~2.7 m furrow banding along one axis.
-            float furrow = sin(dot(vCloudXZ, vec2(0.95, 0.31)) * 2.3);
-            diffuseColor.rgb *= 1.0 + furrow * 0.12 * farmMask;
-            // Forest floor: darker, browner, littered (noise breakup).
-            vec3 floorTint = vec3(0.78, 0.72, 0.6) * (0.85 + 0.3 * csNoise(vCloudXZ * 0.6));
-            diffuseColor.rgb *= mix(vec3(1.0), floorTint, forestMask);
-            // Mown lawn (id 4): faint alternating ~1.4 m stripes, like a cut
-            // sports/park turf. Direction crosses the furrow axis so the two
-            // never alias into one pattern at a meadow/farm seam.
-            float lawnMask = 1.0 - smoothstep(0.4, 1.2, abs(vLanduse - 4.0));
-            float stripe = sin(dot(vCloudXZ, vec2(0.28, 0.96)) * 4.5);
-            diffuseColor.rgb *= 1.0 + stripe * 0.06 * lawnMask;
-          }
-          // Snow is a cool near-white; mixing (not adding) keeps it from blowing out.
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.90, 0.93, 0.97), uSnow);
-          {
-            // ~250 m features drifting on the wind; only the darker lobes read
-            // as shadow (smoothstep gap), kept subtle by uCloudShadow.
-            vec2 cp = vCloudXZ * 0.004 + uCloudShadowOffset * 6.0;
-            float cl = 0.6 * csNoise(cp) + 0.4 * csNoise(cp * 2.1 + 5.3);
-            float shadow = smoothstep(0.45, 0.75, cl);
-            diffuseColor.rgb *= 1.0 - shadow * uCloudShadow;
-          }`,
-        );
-    };
+      // Per-landuse character. aLanduse interpolates across edges -> soft seams.
+      const farmMask = smoothstep(0.4, 1.2, lu.sub(2.0).abs()).oneMinus();
+      const forestMask = smoothstep(0.4, 1.2, lu.sub(1.0).abs()).oneMinus();
+      const lawnMask = smoothstep(0.4, 1.2, lu.sub(4.0).abs()).oneMinus();
+      const furrow = sin(xz.dot(vec2(0.95, 0.31)).mul(2.3)); // ploughed farmland
+      c = c.mul(float(1.0).add(furrow.mul(0.12).mul(farmMask)));
+      const floorTint = vec3(0.78, 0.72, 0.6).mul(float(0.85).add(csNoise(xz.mul(0.6)).mul(0.3)));
+      c = c.mul(mix(vec3(1.0), floorTint, forestMask)); // forest floor
+      const stripe = sin(xz.dot(vec2(0.28, 0.96)).mul(4.5)); // mown-lawn stripes
+      c = c.mul(float(1.0).add(stripe.mul(0.06).mul(lawnMask)));
+
+      // Snow: mix (not add) toward a cool near-white so it never blows out.
+      c = mix(c, vec3(0.9, 0.93, 0.97), this.uSnow);
+
+      // Drifting cloud shadow: ~250 m noise features; only the darker lobes read.
+      const cp = xz.mul(0.004).add(this.uCloudShadowOffset.mul(6.0));
+      const cl = csNoise(cp).mul(0.6).add(csNoise(cp.mul(2.1).add(5.3)).mul(0.4));
+      const shadow = smoothstep(0.45, 0.75, cl);
+      c = c.mul(shadow.mul(this.uCloudShadow).oneMinus());
+      return c;
+    })();
   }
 
   /**
@@ -386,14 +362,14 @@ export class Terrain {
    * @param offset shared cloud-drift offset so shadows track the cloud sheet.
    */
   setCloudShadow(strength: number, offset: THREE.Vector2): void {
-    this.seasonUniforms.uCloudShadow.value = strength;
-    this.seasonUniforms.uCloudShadowOffset.value.copy(offset);
+    this.uCloudShadow.value = strength;
+    this.uCloudShadowOffset.value.copy(offset);
   }
 
   /** Repaint the ground for the given season (instant — just uniforms). */
   setSeason(s: SeasonAppearance): void {
-    this.seasonUniforms.uSnow.value = s.snow;
-    this.seasonUniforms.uGroundTint.value.copy(s.groundTint);
+    this.uSnow.value = s.snow;
+    this.uGroundTint.value.copy(s.groundTint);
   }
 
   /** Raw buffers for the Rapier static trimesh collider. */

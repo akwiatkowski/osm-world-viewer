@@ -8,6 +8,8 @@
 
 import * as THREE from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import { MeshStandardNodeMaterial } from "three/webgpu";
+import { cos, float, Fn, instanceIndex, positionLocal, sin, smoothstep, uniform, vec3 } from "three/tsl";
 import type { Vec2, WorldData } from "./types";
 import { buildRibbon, distSqToPolyline, makeRng, scatterInPolygon } from "./geometry";
 import { densifyPath } from "./roads";
@@ -92,37 +94,36 @@ export function buildReeds(world: WorldData, heightAt: (x: number, z: number) =>
     }
   }
 
+  // Debug (WebGPU migration): confirm whether any reeds spawned in this tile —
+  // distinguishes "no water here" from a rendering/sway regression.
+  console.log(`[reeds] ${spots.length} tufts`);
+
   if (spots.length === 0) {
     return { group, update() {}, setSeason() {} };
   }
 
-  const uTime = { value: 0 };
-  const mat = new THREE.MeshStandardMaterial({
+  const uTime = uniform(0);
+  const mat = new MeshStandardNodeMaterial({
     map: reedBladeTexture(),
     color: reedColor("summer"),
     alphaTest: 0.5,
     side: THREE.DoubleSide,
     roughness: 0.85,
   });
-  // Wind sway: reeds bend more than grass and from a lower anchor.
-  mat.customProgramCacheKey = () => "reed-sway";
-  mat.onBeforeCompile = (shader) => {
-    shader.uniforms.uTime = uTime;
-    shader.vertexShader = shader.vertexShader
-      .replace("#include <common>", "#include <common>\nuniform float uTime;")
-      .replace(
-        "#include <begin_vertex>",
-        `#include <begin_vertex>
-        {
-          vec4 ipos = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
-          float phase = ipos.x * 0.4 + ipos.z * 0.55;
-          float strength = smoothstep(0.0, 1.0, transformed.y);
-          float sway = sin(uTime * 1.9 + phase) + 0.4 * sin(uTime * 4.1 + phase * 1.7);
-          transformed.x += sway * 0.16 * strength;
-          transformed.z += cos(uTime * 1.5 + phase) * 0.11 * strength;
-        }`,
-      );
-  };
+  // Wind sway (TSL positionNode, ADR-12 Phase 2): displace the local vertex before
+  // the instance transform, so the bend is in the reed's own frame (same as the
+  // old begin_vertex patch). strength ramps with local y (0 at base, 1 at tip);
+  // per-instance phase from instanceIndex de-syncs the tufts (spatial coherence is
+  // imperceptible on scattered reeds, so we skip baking the world-XZ phase).
+  mat.positionNode = Fn(() => {
+    const p = positionLocal;
+    const phase = float(instanceIndex).mul(0.6);
+    const strength = smoothstep(0.0, 1.0, p.y);
+    const sway = sin(uTime.mul(1.9).add(phase)).add(sin(uTime.mul(4.1).add(phase.mul(1.7))).mul(0.4));
+    const dx = sway.mul(0.16).mul(strength);
+    const dz = cos(uTime.mul(1.5).add(phase)).mul(0.11).mul(strength);
+    return vec3(p.x.add(dx), p.y, p.z.add(dz));
+  })();
 
   const mesh = new THREE.InstancedMesh(reedGeometry(), mat, spots.length);
   const m = new THREE.Matrix4();

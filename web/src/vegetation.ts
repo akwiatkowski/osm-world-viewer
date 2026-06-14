@@ -5,6 +5,8 @@
  */
 
 import * as THREE from "three";
+import { MeshStandardNodeMaterial } from "three/webgpu";
+import { attribute, cos, float, Fn, instanceIndex, materialColor, mix, normalWorld, positionLocal, positionViewDirection, sin, smoothstep, step, texture, uniform, uv, vec3 } from "three/tsl";
 import type { Vec2, WorldData } from "./types";
 import { distSqToSegment, makeRng, pointInPolygon, polygonBounds, scatterInPolygon } from "./geometry";
 import type { SeasonAppearance } from "./season";
@@ -29,25 +31,31 @@ const FOREST_SPACING = 3.6;
 /** Wildflower palette (Polish meadow): white daisy, yellow, poppy red, cornflower blue. */
 const FLOWER_COLORS = [0xffffff, 0xf6d743, 0xd94b3a, 0x6f8fd8];
 
-/** Shared per-frame / per-season uniforms bound into every veg material. */
-interface VegUniforms {
-  uTime: { value: number };
-  uSnow: { value: number };
-  /** Sun travel direction (sun→scene) in VIEW space — for leaf backlight. */
-  uSunDirView: { value: THREE.Vector3 };
-  /** Current sunlight color (warm at golden hour). */
-  uSunColor: { value: THREE.Color };
-  /** Backlight strength, folded with daylight so it fades out at night. */
-  uBacklit: { value: number };
-  /** Camera world position — drives the canopy distance LOD. */
-  uCamPos: { value: THREE.Vector3 };
-  /** Unit wind direction in world XZ — the way foliage leans. */
-  uWindDir: { value: THREE.Vector2 };
-  /** Gust-modulated wind strength (~0 … 1.4). */
-  uWindStrength: { value: number };
-  /** 0 outside autumn, 1 in autumn — gates the per-tree autumn hue. */
-  uAutumn: { value: number };
+/** Shared per-frame / per-season uniform NODES bound into every veg material
+ *  (ADR-12 Phase 2). A factory + derived type so they carry the full TSL node
+ *  types (used inside the shaders) AND `.value` (written by the per-frame
+ *  setters — uniform() nodes expose both). */
+function makeVegUniforms() {
+  return {
+    uTime: uniform(0),
+    uSnow: uniform(0),
+    /** Sun travel direction (sun→scene) in VIEW space — for leaf backlight. */
+    uSunDirView: uniform(new THREE.Vector3(0, -1, 0)),
+    /** Current sunlight color (warm at golden hour). */
+    uSunColor: uniform(new THREE.Color(1, 1, 1)),
+    /** Backlight strength, folded with daylight so it fades out at night. */
+    uBacklit: uniform(0),
+    /** Camera world position — drives the canopy distance LOD. */
+    uCamPos: uniform(new THREE.Vector3()),
+    /** Unit wind direction in world XZ — the way foliage leans. */
+    uWindDir: uniform(new THREE.Vector2(1, 0)),
+    /** Gust-modulated wind strength (~0 … 1.4). */
+    uWindStrength: uniform(0.4),
+    /** 0 outside autumn, 1 in autumn — gates the per-tree autumn hue. */
+    uAutumn: uniform(0),
+  };
 }
+type VegUniforms = ReturnType<typeof makeVegUniforms>;
 
 /**
  * Canopy distance-LOD has three tiers, encoded per-card in the aDetail attr:
@@ -90,106 +98,80 @@ export interface VegetationResult {
  * whiten, undersides stay clear, scaled by the shared snow uniform.
  */
 function addVegShader(
-  mat: THREE.Material,
+  mat: MeshStandardNodeMaterial,
   uniforms: VegUniforms,
   amplitude: number,
   heightRef: number,
-  snowOnTop: boolean,
+  snowOnTop: boolean, // colorNode: dust up-facing faces white in winter
   backlit: boolean,
-  lod: boolean,
-  autumn = false,
+  lod: boolean, // canopy distance LOD (Stage C) — needs baked aInstPos
+  autumn = false, // colorNode: per-tree autumn hue (leaf canopies)
 ): void {
-  // r170 caches programs by onBeforeCompile.toString() — identical closure
-  // source would silently share one program across different constants.
-  mat.customProgramCacheKey = () => `veg:${amplitude}:${heightRef}:${snowOnTop}:${backlit}:${lod}:${autumn}`;
-  mat.onBeforeCompile = (shader) => {
-    shader.uniforms.uTime = uniforms.uTime;
-    shader.uniforms.uSnow = uniforms.uSnow;
-    shader.uniforms.uSunDirView = uniforms.uSunDirView;
-    shader.uniforms.uSunColor = uniforms.uSunColor;
-    shader.uniforms.uBacklit = uniforms.uBacklit;
-    shader.uniforms.uWindDir = uniforms.uWindDir;
-    shader.uniforms.uWindStrength = uniforms.uWindStrength;
-    if (autumn) shader.uniforms.uAutumn = uniforms.uAutumn;
-    if (lod) shader.uniforms.uCamPos = uniforms.uCamPos;
-    shader.vertexShader = shader.vertexShader
-      .replace(
-        "#include <common>",
-        `#include <common>\nuniform float uTime;\nuniform vec2 uWindDir;\nuniform float uWindStrength;${snowOnTop ? "\nvarying float vSnowUp;" : ""}${lod ? "\nattribute float aDetail;\nuniform vec3 uCamPos;" : ""}${autumn ? "\nattribute vec3 aAutumnColor;\nvarying vec3 vAutumnColor;" : ""}`,
-      )
-      .replace(
-        "#include <begin_vertex>",
-        `#include <begin_vertex>
-        ${snowOnTop ? "vSnowUp = smoothstep(0.15, 0.7, normal.y);" : ""}
-        ${autumn ? "vAutumnColor = aAutumnColor;" : ""}
-        {
-          // Phase from instance world position so trees don't sway in sync.
-          vec4 ipos = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
-          float phase = ipos.x * 0.35 + ipos.z * 0.45;
-          float strength = smoothstep(0.0, ${heightRef.toFixed(2)}, transformed.y);
-          // Lean DOWNWIND with a gusty oscillation, plus a little perpendicular
-          // flutter — all scaled by the shared wind strength so calm air barely
-          // moves and gusts visibly bend the canopy.
-          float osc = sin(uTime * 1.6 + phase) + 0.5 * sin(uTime * 3.7 + phase * 1.3);
-          float amt = ${amplitude.toFixed(3)} * strength * uWindStrength;
-          float along = (0.7 + 0.5 * osc) * amt;
-          float side = cos(uTime * 1.3 + phase) * amt * 0.3;
-          vec2 perp = vec2(-uWindDir.y, uWindDir.x);
-          transformed.x += uWindDir.x * along + perp.x * side;
-          transformed.z += uWindDir.y * along + perp.y * side;
-        }${lod ? `
-        {
-          // Distance LOD: collapse fill cards to a point (degenerate, not
-          // rasterized) by tier as the tree recedes — keeps the silhouette
-          // shell (aDetail 0) at all ranges. Near-dense cards (aDetail 2) drop
-          // first, then the inner core (aDetail 1).
-          vec4 iwp = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
-          float camDist = distance(iwp.xyz, uCamPos);
-          if ((aDetail > 1.5 && camDist > ${NEAR_DETAIL_DIST.toFixed(1)}) ||
-              (aDetail > 0.5 && camDist > ${CANOPY_LOD_DIST.toFixed(1)})) {
-            transformed = vec3(0.0);
-          }
-        }` : ""}`,
-      );
-    if (snowOnTop) {
-      shader.fragmentShader = shader.fragmentShader
-        .replace("#include <common>", "#include <common>\nuniform float uSnow;\nvarying float vSnowUp;")
-        .replace(
-          "#include <color_fragment>",
-          `#include <color_fragment>
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.95, 0.96, 0.98), clamp(uSnow * vSnowUp, 0.0, 1.0));`,
-        );
-    }
-    if (autumn) {
-      // Per-tree autumn hue: in autumn each crown leans toward its own colour
-      // along a green->yellow->orange->red spread, so the forest turns unevenly
-      // rather than flipping to one flat orange. uAutumn gates it to the season.
-      shader.fragmentShader = shader.fragmentShader
-        .replace("#include <common>", "#include <common>\nuniform float uAutumn;\nvarying vec3 vAutumnColor;")
-        .replace(
-          "#include <color_fragment>",
-          "#include <color_fragment>\ndiffuseColor.rgb = mix(diffuseColor.rgb, vAutumnColor, uAutumn * 0.85);",
-        );
-    }
-    if (backlit) {
-      // Cheap leaf transmission: glow when the sun sits behind the canopy
-      // relative to the camera. vViewPosition points fragment→camera, so it
-      // aligns with the sun's travel direction exactly in that back-lit case.
-      shader.fragmentShader = shader.fragmentShader
-        .replace(
-          "#include <common>",
-          "#include <common>\nuniform vec3 uSunDirView;\nuniform vec3 uSunColor;\nuniform float uBacklit;",
-        )
-        .replace(
-          "#include <emissivemap_fragment>",
-          `#include <emissivemap_fragment>
-          {
-            float bl = pow(clamp(dot(normalize(vViewPosition), uSunDirView), 0.0, 1.0), 3.0);
-            totalEmissiveRadiance += uSunColor * (bl * uBacklit);
-          }`,
-        );
-    }
-  };
+  // ADR-12 Phase 2, Stage A: wind sway (positionNode) + leaf backlight
+  // (emissiveNode). Both leave the color/alpha path NATIVE so alpha-tested leaf
+  // cards keep their cutout. Snow/autumn (colorNode) + LOD are later stages.
+
+  // Wind sway: displace the local vertex BEFORE the instance transform, so the
+  // lean is in the plant's own frame (same as the old begin_vertex patch).
+  // strength ramps with local y over heightRef; phase from instanceIndex de-syncs
+  // the instances (spatial gust coherence dropped — imperceptible per-plant).
+  mat.positionNode = Fn(() => {
+    const p = positionLocal;
+    const phase = float(instanceIndex).mul(0.37);
+    const strength = smoothstep(0.0, heightRef, p.y);
+    const osc = sin(uniforms.uTime.mul(1.6).add(phase)).add(sin(uniforms.uTime.mul(3.7).add(phase.mul(1.3))).mul(0.5));
+    const amt = strength.mul(uniforms.uWindStrength).mul(amplitude);
+    const along = osc.mul(0.5).add(0.7).mul(amt); // lean downwind, gusty
+    const side = cos(uniforms.uTime.mul(1.3).add(phase)).mul(amt).mul(0.3); // flutter
+    const wx = uniforms.uWindDir.x;
+    const wy = uniforms.uWindDir.y;
+    // perp = (-wy, wx)
+    const dx = wx.mul(along).add(wy.negate().mul(side));
+    const dz = wy.mul(along).add(wx.mul(side));
+    const swayed = vec3(p.x.add(dx), p.y, p.z.add(dz));
+    if (!lod) return swayed;
+    // Distance LOD: collapse fill cards to the instance origin (degenerate, not
+    // rasterized) by tier as the tree recedes. aDetail (per-vertex): 0 = always-on
+    // silhouette, 1 = inner core (drop past CANOPY_LOD_DIST), 2 = near-dense (drop
+    // past NEAR_DETAIL_DIST). aInstPos (per-instance, baked) gives the camera
+    // distance without needing the instance matrix in-shader. keep = 0 collapses.
+    const aInstPos = attribute("aInstPos", "vec3");
+    const aDetail = attribute("aDetail", "float");
+    const dist = aInstPos.sub(uniforms.uCamPos).length();
+    const keep = step(1.5, aDetail).mul(step(NEAR_DETAIL_DIST, dist))
+      .max(step(0.5, aDetail).mul(step(CANOPY_LOD_DIST, dist)))
+      .oneMinus();
+    return swayed.mul(keep);
+  })();
+
+  // Leaf backlight (additive emissive — does NOT replace color/alpha): glow when
+  // the sun sits behind the canopy relative to the camera. positionViewDirection
+  // points surface→camera and aligns with the sun's travel dir in that case.
+  if (backlit) {
+    mat.emissiveNode = Fn(() => {
+      const bl = positionViewDirection.dot(uniforms.uSunDirView).clamp(0.0, 1.0).pow(3.0);
+      return uniforms.uSunColor.mul(uniforms.uBacklit.mul(bl));
+    })();
+  }
+
+  // Snow dusting (up-facing faces, winter) + per-tree autumn hue (leaf canopies).
+  // Both REPLACE the diffuse, so reconstruct the base albedo (material.color x map)
+  // and feed the map alpha to opacityNode so alpha-tested leaf cutouts survive. The
+  // node material still layers instanceColor/vertexColor on top. normalWorld.y is
+  // the up-facing mask (trees rotate only about Y, so it reads as "snow on top").
+  if (snowOnTop || autumn) {
+    const map = mat.map;
+    mat.colorNode = Fn(() => {
+      const albedo = map ? materialColor.mul(texture(map, uv()).rgb) : materialColor;
+      const afterAutumn = autumn
+        ? mix(albedo, attribute("aAutumnColor", "vec3"), uniforms.uAutumn.mul(0.85))
+        : albedo;
+      return snowOnTop
+        ? mix(afterAutumn, vec3(0.95, 0.96, 0.98), uniforms.uSnow.mul(smoothstep(0.15, 0.7, normalWorld.y)).clamp(0.0, 1.0))
+        : afterAutumn;
+    })();
+    if (map) mat.opacityNode = texture(map, uv()).a;
+  }
 }
 
 /**
@@ -591,17 +573,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   const rng = makeRng(7331);
   const group = new THREE.Group();
   group.name = "vegetation";
-  const uniforms: VegUniforms = {
-    uTime: { value: 0 },
-    uSnow: { value: 0 },
-    uWindDir: { value: new THREE.Vector2(1, 0) },
-    uWindStrength: { value: 0.4 },
-    uAutumn: { value: 0 },
-    uSunDirView: { value: new THREE.Vector3(0, -1, 0) },
-    uSunColor: { value: new THREE.Color(1, 1, 1) },
-    uBacklit: { value: 0 },
-    uCamPos: { value: new THREE.Vector3() },
-  };
+  const uniforms = makeVegUniforms();
 
   // Precompute road segments for "don't plant on the road" rejection.
   const roadSegs: { ax: number; az: number; bx: number; bz: number; halfSq: number }[] = [];
@@ -719,18 +691,18 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   // jitter that multiplies over it, so a season change is just a color swap.
   // Conifers keep their evergreen needle color.
   const foliageMap = foliageTexture();
-  const leafMat = new THREE.MeshStandardMaterial({
+  const leafMat = new MeshStandardNodeMaterial({
     map: foliageMap,
     alphaTest: 0.45,
     side: THREE.DoubleSide,
     color: 0x4e7a3a,
     roughness: 0.9,
   });
-  const needleMat = new THREE.MeshStandardMaterial({ color: 0x2e5230, roughness: 0.9, flatShading: true });
+  const needleMat = new MeshStandardNodeMaterial({ color: 0x2e5230, roughness: 0.9, flatShading: true });
   // Conifer needle-card foliage layered over the solid cones — alpha-tested
   // sprigs that give evergreens close-up needle detail instead of plastic cones.
   const needleMap = needleTexture();
-  const needleCardMat = new THREE.MeshStandardMaterial({
+  const needleCardMat = new MeshStandardNodeMaterial({
     map: needleMap,
     alphaTest: 0.4,
     side: THREE.DoubleSide,
@@ -778,7 +750,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   const placeTrees = (
     kind: TreeKind,
     geo: { trunks: THREE.BufferGeometry[]; canopy: THREE.BufferGeometry },
-    canopyMat: THREE.MeshStandardMaterial,
+    canopyMat: MeshStandardNodeMaterial,
     trunkMat: THREE.MeshStandardMaterial,
     treeH: number,
     leafCanopy: boolean,
@@ -806,6 +778,9 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     const variantOf = new Uint8Array(n);
     // Per-instance autumn target colour (leaf canopies only — conifers stay green).
     const autumnCol = leafCanopy ? new Float32Array(n * 3) : null;
+    // Per-instance world position (x, baseY, z) — read in-shader for the canopy
+    // distance LOD (avoids needing the instance matrix in TSL).
+    const instPos = new Float32Array(n * 3);
     spots.forEach((t, i) => {
       // ~12% saplings, the rest a broad mature size spread.
       const scale = rng() < 0.12 ? 0.45 + rng() * 0.2 : 0.8 + rng() * 0.6;
@@ -816,6 +791,9 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
       variantOf[i] = (rng() * vCount) | 0;
       canopyMesh.setMatrixAt(i, m);
       if (overlayMesh) overlayMesh.setMatrixAt(i, m);
+      instPos[i * 3] = t.x;
+      instPos[i * 3 + 1] = y;
+      instPos[i * 3 + 2] = t.z;
       // Near-white jitter: brightness varies tree to tree, with a faint
       // warm/cool R↔B skew for subtle hue diversity over the season base.
       const bright = 0.82 + rng() * 0.18;
@@ -831,6 +809,11 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     });
     if (autumnCol) {
       canopyMesh.geometry.setAttribute("aAutumnColor", new THREE.InstancedBufferAttribute(autumnCol, 3));
+    }
+    // aInstPos drives the canopy LOD (read per-instance in the sway positionNode).
+    canopyMesh.geometry.setAttribute("aInstPos", new THREE.InstancedBufferAttribute(instPos, 3));
+    if (overlayMesh) {
+      overlayMesh.geometry.setAttribute("aInstPos", new THREE.InstancedBufferAttribute(instPos, 3));
     }
     canopyMesh.castShadow = true;
     canopyMesh.receiveShadow = true;
@@ -878,7 +861,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
       shrubSpots.push([x, z]);
     }
   }
-  const shrubMat = new THREE.MeshStandardMaterial({
+  const shrubMat = new MeshStandardNodeMaterial({
     map: foliageMap,
     alphaTest: 0.45,
     side: THREE.DoubleSide,
@@ -925,7 +908,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
       if (plantable(x, z)) postSpots.push([x, z]);
     });
   }
-  const vineMat = new THREE.MeshStandardMaterial({
+  const vineMat = new MeshStandardNodeMaterial({
     map: foliageMap,
     alphaTest: 0.45,
     side: THREE.DoubleSide,
@@ -975,7 +958,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   let blossomMesh: THREE.InstancedMesh | null = null;
   if (blossomSpots.length > 0) {
     const blossomGeo = leafyCanopyGeometry(rng, 1.7, 1.3, 7, 1.1, 2.2);
-    const blossomMat = new THREE.MeshStandardMaterial({
+    const blossomMat = new MeshStandardNodeMaterial({
       map: blossomTexture(),
       alphaTest: 0.4,
       side: THREE.DoubleSide,
@@ -1105,7 +1088,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   }
 
   // --- Grass tufts -------------------------------------------------------------
-  const grassMat = new THREE.MeshStandardMaterial({
+  const grassMat = new MeshStandardNodeMaterial({
     map: grassBladeTexture(),
     alphaTest: 0.5,
     side: THREE.DoubleSide,
@@ -1187,7 +1170,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   }
 
   // --- Wildflowers (spring/summer only) ----------------------------------------
-  const flowerMat = new THREE.MeshStandardMaterial({
+  const flowerMat = new MeshStandardNodeMaterial({
     map: flowerTexture(),
     alphaTest: 0.5,
     side: THREE.DoubleSide,
@@ -1273,7 +1256,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
       }
     }
   }
-  const weedMat = new THREE.MeshStandardMaterial({
+  const weedMat = new MeshStandardNodeMaterial({
     map: weedTexture(),
     alphaTest: 0.4,
     side: THREE.DoubleSide,

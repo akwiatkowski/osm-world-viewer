@@ -82,6 +82,8 @@ export interface PanelBindings {
   setCloudShadows(b: boolean): void;
   setShadow(size: number): void;
   setAdaptive(b: boolean): void;
+  /** Capture a supersampled PNG of the current view and download it. */
+  onRenderStill(): void;
   onOpenChange(open: boolean): void;
 }
 
@@ -334,6 +336,8 @@ export class ControlPanel {
       (this.root.querySelector("#c-mist") as HTMLInputElement).checked = false;
     });
 
+    this.root.querySelector("#c-still")!.addEventListener("click", () => b.onRenderStill());
+
     // Tab toggles the panel from anywhere; Esc closes it.
     window.addEventListener("keydown", (e) => {
       if (e.code === "Tab") {
@@ -475,6 +479,7 @@ export class ControlPanel {
       <label class="ck"><input type="checkbox" id="c-mist"> Dawn mist</label>
       <label class="ck"><input type="checkbox" id="c-cloudshadow"> Cloud shadows</label>
       <button id="c-drone" type="button">Clear sky (drone)</button>
+      <button id="c-still" type="button">📷 Render still (PNG)</button>
 
       <div class="grp">Quality</div>
       <label>Pixel ratio <select id="c-dpr">${opt([1, 1.5, 2], ["1×", "1.5×", "2× (retina)"])}</select></label>

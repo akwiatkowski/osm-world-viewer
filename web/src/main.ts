@@ -81,6 +81,10 @@ async function init(): Promise<void> {
   // DayNight env-capture callback below can enqueue into it.
   const pendingGpuOps: Array<() => void> = [];
   let frameInFlight = false;
+  // "📷 Render still" (panel): captured at a frame-safe point; the loop pauses
+  // rendering while `capturing` so the renderer isn't resized mid-frame.
+  let stillRequested = false;
+  let capturing = false;
 
   // IBL is captured ONCE, then static. PMREM.fromScene is a synchronous GPU pass
   // (cube render + prefilter, no async variant) — it stalls the whole frame for
@@ -322,6 +326,7 @@ async function init(): Promise<void> {
     setCloudShadows: (b) => { cloudShadows = b; },
     setShadow: (size) => pendingGpuOps.push(() => dayNight.setShadowMapSize(size)),
     setAdaptive: (b) => { adaptive = b; },
+    onRenderStill: () => { stillRequested = true; },
     onOpenChange: (open) => {
       player.setInputEnabled(!open);
       if (open) document.exitPointerLock();
@@ -360,16 +365,60 @@ async function init(): Promise<void> {
   let elapsed = 0;
   const sunTravelView = new THREE.Vector3(); // sun→scene direction, view space
 
+  // Supersampled PNG capture: render the post chain at 2x the window, downscale
+  // into a 2D canvas (clean AA), and download. The loop pauses rendering while
+  // `capturing` so the renderer isn't resized out from under an in-flight frame.
+  const captureStill = async (): Promise<void> => {
+    const ss = 2;
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const dpr = renderer.getPixelRatio();
+    renderer.setPixelRatio(1);
+    renderer.setSize(w * ss, h * ss, false);
+    setPostSize(w * ss, h * ss);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    await post.renderAsync();
+    const out = document.createElement("canvas");
+    out.width = w;
+    out.height = h;
+    const ctx = out.getContext("2d")!;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(renderer.domElement, 0, 0, w, h);
+    out.toBlob((blob) => {
+      if (!blob) return;
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `osm-explorer-${Date.now()}.png`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }, "image/png");
+    renderer.setPixelRatio(dpr);
+    renderer.setSize(w, h, false);
+    setPostSize(w, h);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+  };
+
   renderer.setAnimationLoop(() => {
     const now = performance.now();
 
     // Apply queued GPU-resource changes (DPR/resize/shadow realloc) + the debounced
     // IBL re-capture only when no frame is in flight — a safe point where no submit
     // references the resources.
-    if (!frameInFlight) {
+    if (!frameInFlight && !capturing) {
       if (pendingGpuOps.length > 0) {
         for (const op of pendingGpuOps) op();
         pendingGpuOps.length = 0;
+      }
+      // Render-still capture (panel button): pause the loop's rendering while it
+      // resizes + renders + downloads, then restores.
+      if (stillRequested) {
+        stillRequested = false;
+        capturing = true;
+        captureStill().finally(() => {
+          capturing = false;
+        });
       }
       // Capture the env map ONCE (first dirty, during load) then never again —
       // PMREM stalls the frame ~1s, unacceptable at runtime. Static env reflects
@@ -460,7 +509,7 @@ async function init(): Promise<void> {
     // Serialize rendering: don't issue a new frame while the previous renderAsync
     // is still in flight, so the queued resource mutations above never race a
     // submit (and frames don't pile up when the GPU is slow).
-    if (!frameInFlight) {
+    if (!frameInFlight && !capturing) {
       frameInFlight = true;
       // Render through the node post chain (scene pass + bloom/grade/vignette/ACES).
       post.renderAsync().finally(() => {

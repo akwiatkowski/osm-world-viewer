@@ -77,6 +77,13 @@ export class DayNight {
   private readonly uGround = uniform(new THREE.Color(0x4a4a50));
   private readonly uSunCol = uniform(new THREE.Color(0xfff4e0));
   private readonly uSunInt = uniform(1);
+  // Analytic scattering strengths (set per-frame from the sun elevation):
+  // uMie = broad warm forward-scatter aureole around the sun; uHazeWarm = the
+  // Rayleigh-style azimuthal horizon warming toward the sun at low elevation.
+  private readonly uMie = uniform(0);
+  private readonly uHazeWarm = uniform(0);
+  /** Scratch grey the fog lerps toward under overcast (avoids per-frame alloc). */
+  private readonly fogGrey = new THREE.Color(0.62, 0.64, 0.66);
 
   // --- IBL (ADR-12 Phase 1b) ----------------------------------------------
   // Environment reflections from the node sky, captured with the WebGPU
@@ -130,10 +137,17 @@ export class DayNight {
       // upper sky eases gradually instead of slamming to a dark zenith cap.
       const above = mix(this.uHorizon, this.uZenith, smoothstep(0.0, 0.85, h));
       const base = mix(this.uGround, above, smoothstep(-0.12, 0.04, h));
-      // Sun: a tight disc plus a broader halo, both fading at night via uSunInt.
-      const cosA = dir.dot(this.uSunDir).max(0.0);
+      const cosA = dir.dot(this.uSunDir).max(0.0); // 1 toward the sun, 0 at 90°
+      // Azimuthal scattering (the directional richness a flat vertical gradient
+      // can't give): the long horizon air path warms TOWARD the sun (Rayleigh
+      // out-scatter) while staying deep blue away from it; uHazeWarm gates it to
+      // sunrise/sunset. A broad Mie aureole (uMie) glows warm around the sun.
+      const horizonBand = smoothstep(0.0, 0.45, h).oneMinus(); // 1 at horizon → 0 by ~27°
+      const azimuth = this.uSunCol.mul(cosA.pow(2.0).mul(horizonBand).mul(this.uHazeWarm));
+      const mie = this.uSunCol.mul(cosA.pow(4.0).mul(this.uMie));
+      // Tight sun disc + inner halo, fading at night via uSunInt.
       const glow = cosA.pow(350.0).add(cosA.pow(9.0).mul(0.5));
-      return base.add(this.uSunCol.mul(this.uSunInt).mul(glow));
+      return base.add(azimuth).add(mie).add(this.uSunCol.mul(this.uSunInt).mul(glow));
     });
     const skyMat = new MeshBasicNodeMaterial();
     skyMat.colorNode = sky();
@@ -356,6 +370,10 @@ export class DayNight {
     this.uSunCol.value.copy(this.sun.color);
     this.uSunInt.value = day * (1 - overcast * 0.85); // disc/halo only when sun's up + clear
     this.uSunDir.value.copy(sunDir);
+    // Scattering: a small Mie aureole all day, swelling at low sun; azimuthal
+    // horizon warmth only at sunrise/sunset. Both off under heavy overcast.
+    this.uMie.value = (0.1 + lowSun * 0.5) * day * (1 - overcast);
+    this.uHazeWarm.value = lowSun * 0.9 * (1 - overcast);
     this.skyDome.position.copy(playerPos);
     const airDim = 0.3 + 0.7 * THREE.MathUtils.smoothstep(elevDeg, 0, 30);
     this.sun.intensity = 3.4 * airDim * this.dayFactor * (1 - overcast * 0.75);
@@ -383,6 +401,10 @@ export class DayNight {
     const skySat = Math.min(0.9, 0.3 + 0.45 * lowSun + 0.35 * blueHour);
     const skyLum = 0.45 + 0.22 * this.dayFactor + 0.08 * blueHour;
     this.hemi.color.setHSL(0.6, skySat, skyLum);
+    // Unify: nudge the sky-fill toward the ACTUAL overhead colour so ambient
+    // picks up the scattered sky. Kept gentle (0.2) — this drives the blue-shadow
+    // balance, so it's the one knob to watch when eyeballing.
+    this.hemi.color.lerp(this.uZenith.value, 0.2);
     // Faint warm earth-bounce by day; neutral-cool otherwise.
     this.hemi.groundColor.setHSL(0.09, 0.16 * this.dayFactor, 0.1 + 0.14 * this.dayFactor);
     this.hemi.intensity = (0.14 + 0.42 * this.dayFactor + 0.22 * blueHour) * (1 - overcast * 0.4);
@@ -402,10 +424,13 @@ export class DayNight {
     // crisp aerial shots — pairs with the panel's fog slider + drone preset.
     const altThin = Math.exp(-Math.max(0, playerPos.y - 5) / 120);
     fog.density = (0.0012 + overcast * 0.0045 + this.nightFactor * 0.0008) * this.fogScale * altThin;
-    fog.color.setHSL(0.58, 0.25 * (1 - overcast), 0.12 + 0.55 * this.dayFactor * (1 - overcast * 0.45) + 0.18 * overcast * this.dayFactor);
-    // Aerial perspective: warm the haze toward the sun's color at low sun so
-    // sunrise/sunset distance glows golden instead of staying flat blue.
-    fog.color.lerp(this.sun.color, lowSun * 0.3 * (1 - overcast));
+    // Unified aerial perspective: the haze IS the horizon sky it fades into, so
+    // derive fog from uHorizon and warm it toward the sun with the SAME factor as
+    // the dome's azimuthal term (one warmth source — no double-warm), then grey
+    // it out under overcast.
+    fog.color.copy(this.uHorizon.value);
+    fog.color.lerp(this.uSunCol.value, lowSun * 0.35 * (1 - overcast));
+    fog.color.lerp(this.fogGrey, overcast * 0.6);
 
     this.renderer.toneMappingExposure = 0.45 + 0.6 * this.dayFactor;
 

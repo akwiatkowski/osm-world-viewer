@@ -180,3 +180,14 @@
   (ADR/plan "near-raytraced" item), built-in WebGL2 fallback. Phased plan in
   ~/projects/claude/plans/osm-explorer-2.md; executed on branch spike/webgpu,
   merged to master when Phase 4 is green.
+- **Outcome (2026-06-14)**: migration complete on `spike/webgpu`. Phase 0 (single
+  three instance via Vite alias + WebGPURenderer), Phase 1 (TSL node sky + WebGPU
+  PMREM IBL), Phase 2 (terrain/vegetation/reeds shaders ported to TSL), Phase 3
+  (node post chain: GTAO + bloom + split-tone grade + vignette + ACES). GOD RAYS
+  DROPPED (Olek's call — no node equivalent; low-sun keeps bloom + the warm/blue
+  lighting split). Sky/IBL rebuilt as nodes. Key WebGPU gotchas hit + documented:
+  no mid-frame texture disposal (don't toggle Light.castShadow, defer resource
+  realloc, serialize renderAsync); no flatShading on a node material with a custom
+  positionNode; fog off on additive quads; node texture() doesn't auto-apply the
+  texture matrix. IBL captured once (PMREM stalls the frame). postprocessing + n8ao
+  deps removed. tsc + vite build + 42 vitest green throughout.

@@ -115,6 +115,8 @@ export interface WorldData {
   orchards?: Vec2[][];
   /** landuse=vineyard polygons — trellis vine rows (older worlds omit it). */
   vineyards?: Vec2[][];
+  /** landuse=cemetery polygons — headstones + low wall (older worlds omit it). */
+  cemeteries?: Vec2[][];
   farmland: Vec2[][];
   water: Vec2[][];
   /** natural=wetland (reedbed/marsh/swamp) polygons — dense reed placement. */

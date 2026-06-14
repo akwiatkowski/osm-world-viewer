@@ -13,6 +13,7 @@ import { WebGPURenderer } from "three/webgpu";
 import { buildBackdrop } from "./backdrop";
 import { buildBuildings } from "./buildings";
 import { createPost, type LookMode } from "./effects";
+import { buildCemeteries } from "./cemeteries";
 import { buildFences } from "./fences";
 import { buildLabels } from "./labels";
 import { buildLamps } from "./lamps";
@@ -117,6 +118,9 @@ async function init(): Promise<void> {
 
   const reeds = buildReeds(world, (x, z) => terrain.heightAt(x, z));
   scene.add(reeds.group);
+
+  // Cemeteries: headstones + a low perimeter wall (landuse=cemetery).
+  scene.add(buildCemeteries(world, (x, z) => terrain.heightAt(x, z)));
 
   // Property boundaries: fences, walls, hedges (only walls collide).
   const fences = buildFences(world, (x, z) => terrain.heightAt(x, z));

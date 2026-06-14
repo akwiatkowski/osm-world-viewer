@@ -497,6 +497,10 @@ def area_kind(tags):
     # dense reed placement in the renderer (distinct from open water).
     if tags.get("natural") == "wetland":
         return "wetland"
+    # Cemeteries (landuse=cemetery / amenity=grave_yard) — rendered with a low
+    # wall, rows of headstones, and scattered trees.
+    if tags.get("landuse") == "cemetery" or tags.get("amenity") == "grave_yard":
+        return "cemetery"
     return None
 
 
@@ -685,7 +689,7 @@ class WorldHandler(osmium.SimpleHandler):
         self.buildings = []
         self.roads = []
         self.areas = {"forest": [], "grass": [], "farmland": [], "water": [], "wetland": [],
-                      "scrub": [], "orchard": [], "vineyard": []}
+                      "scrub": [], "orchard": [], "vineyard": [], "cemetery": []}
         self.waterways = []
         self.trees = []        # individual natural=tree nodes
         self.lamps = []        # highway=street_lamp nodes
@@ -903,7 +907,7 @@ def build_world(cfg, osm, heights, cols, rows, center_elev, backdrop=None, parce
         })
 
     def rings(kind):
-        return [to_local_ring(a["coords"], lat, lon) for a in osm.areas[kind]]
+        return [to_local_ring(a["coords"], lat, lon) for a in osm.areas.get(kind, [])]
 
     waterways = [{
         "path": to_local_path(w["coords"], lat, lon),
@@ -989,6 +993,7 @@ def build_world(cfg, osm, heights, cols, rows, center_elev, backdrop=None, parce
         "scrub": rings("scrub"),
         "orchards": rings("orchard"),
         "vineyards": rings("vineyard"),
+        "cemeteries": rings("cemetery"),
         "farmland": rings("farmland"),
         "water": rings("water"),
         "wetlands": rings("wetland"),

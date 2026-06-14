@@ -5,27 +5,13 @@
 
 import * as THREE from "three";
 import { MeshStandardNodeMaterial } from "three/webgpu";
-import { attribute, float, floor, Fn, fract, mix, positionWorld, sin, smoothstep, texture, uniform, uv, vec2, vec3 } from "three/tsl";
+import { attribute, float, Fn, mix, positionWorld, sin, smoothstep, uniform, vec2, vec3 } from "three/tsl";
 import type { Node, ShaderNodeObject } from "three/tsl";
 import type { Vec2, WaterwayData, WorldData } from "./types";
 import { distSqToPolyline, makeRng, pointInPolygon, PolygonSet, polygonBounds } from "./geometry";
 import type { SeasonAppearance } from "./season";
 import { groundMaps } from "./textures";
-
-// Cheap 2-octave value noise (ported verbatim from the old GLSL ground patch so
-// the anti-tiling / forest-floor / cloud-shadow look is unchanged). Hash +
-// bilinear interpolation with a smoothstep fade.
-const csHash = Fn(([p]: [ShaderNodeObject<Node>]) => fract(sin(p.dot(vec2(127.1, 311.7))).mul(43758.5453)));
-const csNoise = Fn(([p]: [ShaderNodeObject<Node>]) => {
-  const i = floor(p);
-  const f = fract(p);
-  const u = f.mul(f).mul(float(3.0).sub(f.mul(2.0))); // f*f*(3-2f)
-  const a = csHash(i);
-  const b = csHash(i.add(vec2(1, 0)));
-  const c = csHash(i.add(vec2(0, 1)));
-  const d = csHash(i.add(vec2(1, 1)));
-  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-});
+import { csNoise, sampleScaled } from "./tsl-helpers";
 
 /** How far below the surrounding bank a pond bed sits (meters). */
 const WATER_BED_DEPTH = 1.2;
@@ -321,9 +307,8 @@ export class Terrain {
    * noise so cloud shadows drift over the ground, not with the camera.
    */
   private groundColorNode(map: THREE.Texture) {
-    const rep = map.repeat;
     return Fn(() => {
-      const albedo = texture(map, uv().mul(vec2(rep.x, rep.y))).rgb;
+      const albedo = sampleScaled(map);
       const vcol = attribute("color", "vec3");
       const lu = attribute("aLanduse", "float");
       const xz = positionWorld.xz;

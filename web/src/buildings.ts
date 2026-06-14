@@ -15,11 +15,12 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { MeshStandardNodeMaterial } from "three/webgpu";
-import { attribute, Fn, mix, normalWorld, smoothstep, texture, uniform, uv, vec2, vec3 } from "three/tsl";
+import { attribute, Fn, mix, normalWorld, smoothstep, uniform, vec3 } from "three/tsl";
 import type { BuildingData, Vec2, WorldData } from "./types";
 import { ensureWinding, makeRng, orientedBoundingBox, polygonArea, polygonCentroid } from "./geometry";
 import type { SeasonAppearance } from "./season";
 import { brickTexture, metalRoofTexture, plankTexture, plasterTexture, roofTileTexture, windowGlowTexture } from "./textures";
+import { sampleScaled } from "./tsl-helpers";
 
 const METERS_PER_LEVEL = 2.8;
 const ROOF_OVERHANG = 0.35;
@@ -754,9 +755,8 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
   // the texture matrix); normalMap stays native.
   const uSnow = uniform(0);
   const roofSnowColor = (map: THREE.Texture) => {
-    const rep = map.repeat;
     return Fn(() => {
-      const albedo = texture(map, uv().mul(vec2(rep.x, rep.y))).rgb.mul(attribute("color", "vec3"));
+      const albedo = sampleScaled(map).mul(attribute("color", "vec3"));
       const upMask = smoothstep(0.2, 0.6, normalWorld.y); // snow sits on the pitch, not eave undersides
       return mix(albedo, vec3(0.92, 0.94, 0.98), uSnow.mul(upMask).clamp(0.0, 1.0));
     })();

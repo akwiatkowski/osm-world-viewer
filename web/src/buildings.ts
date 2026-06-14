@@ -330,11 +330,22 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
     const obb = orientedBoundingBox(fp);
     const [cx, cz] = polygonCentroid(fp);
 
-    // Base: lowest terrain under the footprint, walls embedded 0.5 m so
-    // sloped ground never opens a gap under a wall.
-    let base = Infinity;
-    for (const [x, z] of fp) base = Math.min(base, heightAt(x, z));
-    base = Math.min(base, heightAt(cx, cz)) - 0.5;
+    // Living floor at the HIGHEST terrain under the footprint, so no wall (and
+    // none of its windows/doors) is ever buried on a slope. A concrete foundation
+    // fills the gap down to the lowest ground — exposed as a plinth on the
+    // downhill sides, mostly buried on flat ground.
+    let minT = Infinity;
+    let maxT = -Infinity;
+    for (const [x, z] of fp) {
+      const h = heightAt(x, z);
+      if (h < minT) minT = h;
+      if (h > maxT) maxT = h;
+    }
+    const chH = heightAt(cx, cz);
+    minT = Math.min(minT, chH);
+    maxT = Math.max(maxT, chH);
+    const floorY = maxT; // ground-floor / living level
+    const foundBottom = minT - 0.5; // foundation embedded 0.5 m below the lowest ground
 
     const wallH = wallHeightFor(b, rng);
     let roof = pickRoof(b, obb.fill, area);
@@ -357,7 +368,7 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
     }
     roofTint.setHex(ROOF_PALETTE[Math.floor(rng() * ROOF_PALETTE.length)]);
 
-    const yTop = base + 0.5 + wallH; // wall top (0.5 = embedded foundation)
+    const yTop = floorY + wallH; // wall top (walls start at the living floor)
     const ridgeBase = Math.min(obb.shortLen * (b.kind === "church" ? 0.7 : 0.38), 4.5);
     const ridgeH = roof === "flat" ? 0 : Math.max(1.0, ridgeBase);
 
@@ -392,13 +403,16 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
       const nz = -dx / len;
       n.set(nx, 0, nz);
 
-      // Plinth: dark concrete band just proud of the wall — visually
-      // grounds the building instead of letting plaster meet grass.
+      // Concrete foundation + plinth: from the embedded foundation bottom up to
+      // just above the living floor, slightly proud of the wall. On a slope the
+      // lower part is exposed as the house's foundation; on flat ground it reads
+      // as the usual plinth band. Dark concrete tint regardless of wall material.
+      const plinthTop = floorY + 0.6;
       walls.quad(
-        [x1 + nx * 0.05, base, z1 + nz * 0.05, uCursor, 0],
-        [x1 + nx * 0.05, base + 0.85, z1 + nz * 0.05, uCursor, 0.85],
-        [x2 + nx * 0.05, base + 0.85, z2 + nz * 0.05, uCursor + len, 0.85],
-        [x2 + nx * 0.05, base, z2 + nz * 0.05, uCursor + len, 0],
+        [x1 + nx * 0.05, foundBottom, z1 + nz * 0.05, uCursor, 0],
+        [x1 + nx * 0.05, plinthTop, z1 + nz * 0.05, uCursor, plinthTop - foundBottom],
+        [x2 + nx * 0.05, plinthTop, z2 + nz * 0.05, uCursor + len, plinthTop - foundBottom],
+        [x2 + nx * 0.05, foundBottom, z2 + nz * 0.05, uCursor + len, 0],
         n,
         PLINTH_TINT,
       );
@@ -407,10 +421,10 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
       // triangles CCW as seen from outside, matching the outward normal —
       // the reverse order gets back-face culled and walls turn see-through.
       walls.quad(
-        [x1, base, z1, uCursor, 0],
-        [x1, yTop, z1, uCursor, wallH + 0.5],
-        [x2, yTop, z2, uCursor + len, wallH + 0.5],
-        [x2, base, z2, uCursor + len, 0],
+        [x1, floorY, z1, uCursor, 0],
+        [x1, yTop, z1, uCursor, wallH],
+        [x2, yTop, z2, uCursor + len, wallH],
+        [x2, floorY, z2, uCursor + len, 0],
         n,
         tint,
       );
@@ -420,17 +434,23 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
         const floors = b.kind === "barn" || b.kind === "industrial" ? 1 : Math.max(1, Math.floor(wallH / METERS_PER_LEVEL));
         const slots = Math.min(6, Math.max(1, Math.floor(len / 3.4)));
         for (let f = 0; f < floors; f++) {
-          // Barns get one small high window; houses get sill at 1.0 m.
-          const sillY = b.kind === "barn" || b.kind === "industrial" ? base + 0.5 + wallH - 1.8 : base + 0.5 + f * METERS_PER_LEVEL + 1.0;
+          // Barns get one small high window; houses get sill at 1.0 m. Referenced
+          // to the living floor (= highest ground), so the row is above grade.
+          const sillY = b.kind === "barn" || b.kind === "industrial" ? floorY + wallH - 1.8 : floorY + f * METERS_PER_LEVEL + 1.0;
           if (sillY + 1.3 * winSy > yTop - 0.1) continue; // row would poke past the wall top
           for (let s = 0; s < slots; s++) {
             const t = (s + 1) / (slots + 1);
             // Ground-floor windows step aside for the door.
             if (f === 0 && i === doorEdge && Math.abs(t - doorT) * len < 1.5) continue;
+            const wx = x1 + dx * t + nx * 0.02;
+            const wz = z1 + dz * t + nz * 0.02;
+            // Safety cull: skip a window whose sill is still below the local ground
+            // (an extreme bump poking above the living floor mid-facade).
+            if (sillY < heightAt(wx, wz)) continue;
             windows.push({
-              x: x1 + dx * t + nx * 0.02,
+              x: wx,
               y: sillY + 0.65 * winSy, // instance center: sill + half window height
-              z: z1 + dz * t + nz * 0.02,
+              z: wz,
               nx,
               nz,
               lit: rng() < 0.55,
@@ -456,10 +476,9 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
       const doorH = b.kind === "barn" ? 3.0 : b.kind === "garage" ? 2.2 : 2.1;
       const px = x1 + dx * doorT;
       const pz = z1 + dz * doorT;
-      const ground = heightAt(px, pz);
       doors.push({
         x: px + nx * 0.04,
-        y: ground + 0.12 + doorH / 2, // sits on the step
+        y: floorY + 0.12 + doorH / 2, // at the living floor (foundation/steps below on a slope)
         z: pz + nz * 0.04,
         nx,
         nz,
@@ -474,7 +493,7 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
         const tz = dz / len;
         plaques.push({
           x: px + tx * 0.6 + nx * 0.04,
-          y: ground + 1.55,
+          y: floorY + 1.55,
           z: pz + tz * 0.6 + nz * 0.04,
           nx,
           nz,
@@ -677,7 +696,7 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
         [tcx - L[0] * hw2 + S[0] * hw2, tcz - L[1] * hw2 + S[1] * hw2],
       ];
       const towerTop = yTop + ridgeH + 2.8;
-      walls.prism(ring, base, towerTop, tint, false);
+      walls.prism(ring, foundBottom, towerTop, tint, false);
       // Spire: pyramid over the tower ring, same winding rule as roofs.
       const apexY = towerTop + side * 1.0;
       const ringW = ensureWinding(ring);
@@ -708,7 +727,7 @@ export function buildBuildings(world: WorldData, heightAt: (x: number, z: number
         for (const lSign of [1, -1]) {
           const cxp = ocx + L[0] * hl * lSign + S[0] * so * sSign;
           const czp = ocz + L[1] * hl * lSign + S[1] * so * sSign;
-          addBeam(trim, cxp, gutterY, czp, cxp, base + 0.3, czp, Lv, Sv, 0.035, 0.035, GALV);
+          addBeam(trim, cxp, gutterY, czp, cxp, heightAt(cxp, czp) + 0.3, czp, Lv, Sv, 0.035, 0.035, GALV);
         }
       }
     }

@@ -9,8 +9,9 @@ import type { WorldData } from "./types";
 import { buildRibbon } from "./geometry";
 import { asphaltTexture, gravelTexture } from "./textures";
 
-/** Road sits this far above terrain to avoid z-fighting on slopes. */
-const ROAD_LIFT = 0.08;
+/** Road surface sits this far above terrain — also the curb depth (the road is a
+ *  thin raised slab: surface at +ROAD_LIFT, curb walls down to the terrain). */
+const ROAD_LIFT = 0.05;
 const MARKING_LIFT = 0.04;
 
 /** Highway classes that get a painted center line. */
@@ -22,7 +23,7 @@ interface RibbonTarget {
   indices: number[];
 }
 
-function appendRibbon(target: RibbonTarget, path: [number, number][], width: number, heightAt: (x: number, z: number) => number, lift: number, vScale: number): void {
+function appendRibbon(target: RibbonTarget, path: [number, number][], width: number, heightAt: (x: number, z: number) => number, lift: number, vScale: number, curb = false): void {
   const { pairs } = buildRibbon(path, width);
   if (pairs.length < 2) return;
   const offset = target.positions.length / 3;
@@ -34,6 +35,24 @@ function appendRibbon(target: RibbonTarget, path: [number, number][], width: num
     const a = offset + i * 2; // left_i, right_i, left_i+1, right_i+1
     // Two CCW-from-above triangles per quad (left = +perp side).
     target.indices.push(a, a + 2, a + 1, a + 1, a + 2, a + 3);
+  }
+  if (!curb) return;
+  // Curb side walls: a vertical strip down each edge from the road surface to the
+  // terrain, so the road reads as a thin raised slab (not a flat decal). Material
+  // is DoubleSide, so the wall winding doesn't matter.
+  for (const left of [true, false]) {
+    const base = target.positions.length / 3;
+    for (const pr of pairs) {
+      const ex = left ? pr.lx : pr.rx;
+      const ez = left ? pr.lz : pr.rz;
+      const g = heightAt(ex, ez);
+      target.positions.push(ex, g + lift, ez, ex, g, ez); // top (surface), bottom (terrain)
+      target.uvs.push(0, pr.dist * vScale, 0.06, pr.dist * vScale);
+    }
+    for (let i = 0; i < pairs.length - 1; i++) {
+      const a = base + i * 2;
+      target.indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    }
   }
 }
 
@@ -71,7 +90,7 @@ export function buildRoads(world: WorldData, heightAt: (x: number, z: number) =>
       ([x, z]) => [Math.max(-half, Math.min(half, x)), Math.max(-half, Math.min(half, z))] as [number, number],
     );
     const target = road.surface === "gravel" ? gravel : asphalt;
-    appendRibbon(target, path, road.width, heightAt, ROAD_LIFT, 0.25);
+    appendRibbon(target, path, road.width, heightAt, ROAD_LIFT, 0.25, true); // with curb
 
     if (MARKED.has(road.highway) && road.surface === "asphalt") {
       appendRibbon(markings, path, 0.15, heightAt, ROAD_LIFT + MARKING_LIFT, 0.25);
@@ -90,8 +109,9 @@ export function buildRoads(world: WorldData, heightAt: (x: number, z: number) =>
     group.add(mesh);
   };
 
-  make(asphalt, new THREE.MeshStandardMaterial({ map: asphaltTexture(), roughness: 0.95 }));
-  make(gravel, new THREE.MeshStandardMaterial({ map: gravelTexture(), roughness: 1.0 }));
+  // DoubleSide so the curb side-walls show regardless of winding.
+  make(asphalt, new THREE.MeshStandardMaterial({ map: asphaltTexture(), roughness: 0.95, side: THREE.DoubleSide }));
+  make(gravel, new THREE.MeshStandardMaterial({ map: gravelTexture(), roughness: 1.0, side: THREE.DoubleSide }));
 
   // Dashed center line: alphaMap-free trick — small repeating texture would
   // be overkill; a simple emission-free off-white with polygonOffset works,

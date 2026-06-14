@@ -30,6 +30,7 @@ import { loadManifest, loadWorld, resolvePlace, tileBase } from "./places";
 import { SEASONS, seasonForDay, type Seasonal } from "./season";
 import { DayNight } from "./sky";
 import { Terrain } from "./terrain";
+import { loadTransit } from "./transitOverlay";
 import { Hud, showError } from "./ui";
 import { buildVegetation } from "./vegetation";
 import { buildWater } from "./water";
@@ -204,6 +205,9 @@ async function init(): Promise<void> {
   // Moving traffic: trains/buses/bikes with night headlights + emissive glow.
   const traffic = buildTraffic(world, heightAt, dayNight);
   scene.add(traffic.group);
+
+  // TEMPORARY: Miasteczko transit PoC overlay (Szamocin only; no-op elsewhere).
+  const transit = await loadTransit(scene, heightAt, place.cell);
 
   const weather = new Weather(scene);
 
@@ -479,6 +483,7 @@ async function init(): Promise<void> {
     terrain.setCloudShadow(cloudShadowStrength, dayNight.cloudDrift);
     lamps.update(player.position, dayNight.nightFactor);
     traffic.update(dt, player.position, dayNight.nightFactor);
+    transit?.update(dt); // TEMPORARY transit PoC (null off-Szamocin)
     weather.update(dt, elapsed, camera.position, wind.dir, wind.strength);
     vegetation.update(elapsed, camera.position);
     vegetation.setWind(wind.dir, wind.strength);

@@ -3,6 +3,9 @@
 # never commit it.
 web/public/data
 
+# TEMPORARY transit PoC: symlink to the microsim transit.json (throwaway).
+web/public/transit.json
+
 # Build output / deps
 node_modules/
 web/node_modules/

@@ -200,6 +200,8 @@ export interface PlaceMeta {
 export interface ManifestCell {
   cell: string;
   label: string;
+  /** Stable URL slug written by the extractor; falls back to slugify(label) when absent. */
+  slug?: string;
   center: { lat: number; lon: number };
   bbox: {
     min_lon: number;

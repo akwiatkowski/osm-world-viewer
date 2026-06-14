@@ -39,15 +39,16 @@ export function slugify(label: string): string {
 }
 
 /**
- * Map a manifest cell to a selectable place. The geo-extractor's manifest is
- * keyed by quantized coordinate and (for now) carries no catalog metadata, so
+ * Map a manifest cell to a selectable place. Prefer the extractor's own `slug`
+ * and fall back to slugify(label) when it's absent. The geo-extractor's manifest
+ * is keyed by quantized coordinate and (for now) carries no catalog metadata, so
  * province/commune/population are null and buildingCount is 0 until the scene
  * loads — these only affect the browse-tree grouping and sort, which degrade to
  * a flat "—" bucket.
  */
 function cellToPlace(c: ManifestCell): PlaceMeta {
   return {
-    slug: slugify(c.label),
+    slug: c.slug ?? slugify(c.label),
     cell: c.cell,
     name: c.label,
     lat: c.center.lat,

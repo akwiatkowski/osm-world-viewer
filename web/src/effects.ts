@@ -12,7 +12,8 @@
 
 import { PostProcessing, WebGPURenderer } from "three/webgpu";
 import { bloom } from "three/addons/tsl/display/BloomNode.js";
-import { float, mix, pass, smoothstep, uniform, uv, vec2, vec3 } from "three/tsl";
+import { ao } from "three/addons/tsl/display/GTAONode.js";
+import { float, mix, mrt, output, pass, smoothstep, transformedNormalView, uniform, uv, vec2, vec3 } from "three/tsl";
 import type * as THREE from "three";
 
 /** Look presets — the panel-selectable grade (G key cycles). The warm-light /
@@ -46,12 +47,23 @@ export interface Post {
 }
 
 export function createPost(renderer: WebGPURenderer, scene: THREE.Scene, camera: THREE.Camera): Post {
+  // Scene pass with an MRT normal output so GTAO can read view normals + depth.
   const scenePass = pass(scene, camera);
-  const sceneColor = scenePass.getTextureNode();
+  scenePass.setMRT(mrt({ output, normal: transformedNormalView }));
+  const sceneColor = scenePass.getTextureNode("output");
+  const sceneNormal = scenePass.getTextureNode("normal");
+  const sceneDepth = scenePass.getTextureNode("depth");
+
+  // GTAO ambient occlusion (replaces the WebGL n8ao). The AO factor multiplies
+  // the scene before bloom — contact-shadow darkening in crevices/under eaves.
+  const aoNode = ao(sceneDepth, sceneNormal, camera);
+  const uAo = uniform(1); // setAO toggles this (1 = on, 0 = off)
+  const aoFactor = mix(float(1.0), aoNode.getTextureNode().r, uAo);
+  const occluded = sceneColor.mul(aoFactor);
 
   // Bloom: threshold 1.0 means only HDR>1 (emissive windows/lamps) blooms.
   // strength/radius match the old pmndrs bloom (intensity 0.55).
-  const bloomPass = bloom(sceneColor, 0.55, 0.4, 1.0);
+  const bloomPass = bloom(occluded, 0.55, 0.4, 1.0);
 
   // Color-grade uniforms (mutated by setLook).
   const uSat = uniform(LOOKS.physical.saturation);
@@ -63,7 +75,7 @@ export function createPost(renderer: WebGPURenderer, scene: THREE.Scene, camera:
   const HIGH_TINT = vec3(1.14, 1.02, 0.82); // warm gold
 
   // Scene + additive bloom, then the grade — all in linear HDR before ACES.
-  const lit = sceneColor.add(bloomPass).rgb;
+  const lit = occluded.add(bloomPass).rgb;
   // Split-tone: lerp shadow->highlight tint by luminance, scaled by uSplit.
   const tint = mix(SHADOW_TINT, HIGH_TINT, smoothstep(0.0, 0.6, lit.dot(LUMA)));
   const split = lit.mul(mix(vec3(1.0), tint, uSplit));
@@ -85,8 +97,8 @@ export function createPost(renderer: WebGPURenderer, scene: THREE.Scene, camera:
       uContrast.value = LOOKS[mode].contrast;
       uSplit.value = LOOKS[mode].split;
     },
-    setAO(_enabled: boolean) {
-      // Stage 2 (GTAO). No-op for now.
+    setAO(enabled: boolean) {
+      uAo.value = enabled ? 1 : 0;
     },
     setBloom(intensity: number) {
       bloomPass.strength.value = intensity;
@@ -96,6 +108,7 @@ export function createPost(renderer: WebGPURenderer, scene: THREE.Scene, camera:
     },
     setSize(width: number, height: number) {
       bloomPass.setSize(width, height);
+      aoNode.setSize(width, height);
     },
   };
 }

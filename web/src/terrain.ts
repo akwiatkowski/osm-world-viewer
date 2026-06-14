@@ -8,7 +8,7 @@ import { MeshStandardNodeMaterial } from "three/webgpu";
 import { attribute, float, floor, Fn, fract, mix, positionWorld, sin, smoothstep, texture, uniform, uv, vec2, vec3 } from "three/tsl";
 import type { Node, ShaderNodeObject } from "three/tsl";
 import type { Vec2, WaterwayData, WorldData } from "./types";
-import { distSqToPolyline, makeRng, pointInPolygon, polygonBounds } from "./geometry";
+import { distSqToPolyline, makeRng, pointInPolygon, PolygonSet, polygonBounds } from "./geometry";
 import type { SeasonAppearance } from "./season";
 import { groundMaps } from "./textures";
 
@@ -223,14 +223,17 @@ export class Terrain {
     // Landuse tint zones (order fixes the id = index+1). Forest floor darker,
     // farmland brown-ish, meadow fresh, lawn greener, scrub dry-olive, orchard
     // grassy, vineyard tilled.
-    const tintZones: { polys: Vec2[][]; color: THREE.Color; bounds: ReturnType<typeof polygonBounds>[] }[] = [
-      { polys: world.forests, color: new THREE.Color(0.55, 0.62, 0.5), bounds: world.forests.map(polygonBounds) },
-      { polys: world.farmland, color: new THREE.Color(1.12, 0.98, 0.72), bounds: world.farmland.map(polygonBounds) },
-      { polys: meadowPolys, color: new THREE.Color(1.05, 1.12, 0.92), bounds: meadowPolys.map(polygonBounds) },
-      { polys: lawnPolys, color: new THREE.Color(0.92, 1.12, 0.82), bounds: lawnPolys.map(polygonBounds) },
-      { polys: world.scrub ?? [], color: new THREE.Color(1.04, 1.0, 0.78), bounds: (world.scrub ?? []).map(polygonBounds) },
-      { polys: world.orchards ?? [], color: new THREE.Color(1.0, 1.1, 0.84), bounds: (world.orchards ?? []).map(polygonBounds) },
-      { polys: world.vineyards ?? [], color: new THREE.Color(1.1, 1.0, 0.76), bounds: (world.vineyards ?? []).map(polygonBounds) },
+    // Grid-indexed so the per-vertex "which zone?" test (cols×rows ≈ 250k
+    // queries) doesn't linear-scan every polygon. Order = id priority (first
+    // containing zone wins): forest, farmland, meadow, lawn, scrub, orchard, vineyard.
+    const tintZones: { set: PolygonSet; color: THREE.Color }[] = [
+      { set: new PolygonSet(world.forests), color: new THREE.Color(0.55, 0.62, 0.5) },
+      { set: new PolygonSet(world.farmland), color: new THREE.Color(1.12, 0.98, 0.72) },
+      { set: new PolygonSet(meadowPolys), color: new THREE.Color(1.05, 1.12, 0.92) },
+      { set: new PolygonSet(lawnPolys), color: new THREE.Color(0.92, 1.12, 0.82) },
+      { set: new PolygonSet(world.scrub ?? []), color: new THREE.Color(1.04, 1.0, 0.78) },
+      { set: new PolygonSet(world.orchards ?? []), color: new THREE.Color(1.0, 1.1, 0.84) },
+      { set: new PolygonSet(world.vineyards ?? []), color: new THREE.Color(1.1, 1.0, 0.76) },
     ];
 
     const rng = makeRng(42);
@@ -253,15 +256,10 @@ export class Terrain {
         tmp.copy(base);
         let lu = 0;
         for (let zi = 0; zi < tintZones.length; zi++) {
-          const zone = tintZones[zi];
-          for (let p = 0; p < zone.polys.length; p++) {
-            const b = zone.bounds[p];
-            if (x < b.minX || x > b.maxX || z < b.minZ || z > b.maxZ) continue;
-            if (pointInPolygon(x, z, zone.polys[p])) {
-              tmp.copy(zone.color);
-              lu = zi + 1; // 1 forest, 2 farmland, 3 meadow, 4 lawn, 5 scrub, 6 orchard, 7 vineyard
-              break;
-            }
+          if (tintZones[zi].set.contains(x, z)) {
+            tmp.copy(tintZones[zi].color);
+            lu = zi + 1; // 1 forest, 2 farmland, 3 meadow, 4 lawn, 5 scrub, 6 orchard, 7 vineyard
+            break;
           }
         }
         landuse[i] = lu;

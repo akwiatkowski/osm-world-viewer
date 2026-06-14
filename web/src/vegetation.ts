@@ -8,7 +8,7 @@ import * as THREE from "three";
 import { MeshStandardNodeMaterial } from "three/webgpu";
 import { attribute, cos, float, Fn, instanceIndex, materialColor, mix, normalWorld, positionLocal, positionViewDirection, sin, smoothstep, step, texture, uniform, uv, vec3 } from "three/tsl";
 import type { Vec2, WorldData } from "./types";
-import { distSqToSegment, makeRng, pointInPolygon, polygonBounds, scatterInPolygon } from "./geometry";
+import { makeRng, pointInPolygon, PolygonSet, scatterInPolygon, SegmentSet } from "./geometry";
 import { densifyPath } from "./roads";
 import type { SeasonAppearance } from "./season";
 import { barkTexture, blossomTexture, flowerTexture, foliageTexture, grassBladeTexture, needleTexture, particleTexture, weedTexture } from "./textures";
@@ -576,39 +576,25 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   group.name = "vegetation";
   const uniforms = makeVegUniforms();
 
-  // Precompute road segments for "don't plant on the road" rejection.
-  const roadSegs: { ax: number; az: number; bx: number; bz: number; halfSq: number }[] = [];
+  // Spatial-index the "don't plant here" / "which zone am I in" sets once
+  // (uniform-grid buckets). The grass sweep + tree scatter query these hundreds
+  // of thousands of times during the build, so a linear scan per query was the
+  // dominant world-build cost. The grid only prunes; pointInPolygon stays exact.
+  const roadSegs: { ax: number; az: number; bx: number; bz: number; rSq: number }[] = [];
   for (const r of world.roads) {
     const half = r.width / 2 + 1.0;
     for (let i = 1; i < r.path.length; i++) {
-      roadSegs.push({ ax: r.path[i - 1][0], az: r.path[i - 1][1], bx: r.path[i][0], bz: r.path[i][1], halfSq: half * half });
+      roadSegs.push({ ax: r.path[i - 1][0], az: r.path[i - 1][1], bx: r.path[i][0], bz: r.path[i][1], rSq: half * half });
     }
   }
-  const onRoad = (x: number, z: number): boolean => {
-    for (const s of roadSegs) {
-      if (distSqToSegment(x, z, s.ax, s.az, s.bx, s.bz) < s.halfSq) return true;
-    }
-    return false;
-  };
-
-  const buildingBounds = world.buildings.map((b) => polygonBounds(b.footprint));
-  const inBuilding = (x: number, z: number): boolean => {
-    for (let i = 0; i < world.buildings.length; i++) {
-      const bb = buildingBounds[i];
-      if (x < bb.minX - 1 || x > bb.maxX + 1 || z < bb.minZ - 1 || z > bb.maxZ + 1) continue;
-      if (pointInPolygon(x, z, world.buildings[i].footprint)) return true;
-    }
-    return false;
-  };
-  const waterBounds = world.water.map(polygonBounds);
-  const inWater = (x: number, z: number): boolean => {
-    for (let i = 0; i < world.water.length; i++) {
-      const wb = waterBounds[i];
-      if (x < wb.minX || x > wb.maxX || z < wb.minZ || z > wb.maxZ) continue;
-      if (pointInPolygon(x, z, world.water[i])) return true;
-    }
-    return false;
-  };
+  const roadSet = new SegmentSet(roadSegs);
+  const onRoad = (x: number, z: number): boolean => roadSet.near(x, z);
+  const buildingSet = new PolygonSet(world.buildings.map((b) => b.footprint));
+  const inBuilding = (x: number, z: number): boolean => buildingSet.contains(x, z);
+  const waterSet = new PolygonSet(world.water);
+  const inWater = (x: number, z: number): boolean => waterSet.contains(x, z);
+  const forestSet = new PolygonSet(world.forests);
+  const inForest = (x: number, z: number): boolean => forestSet.contains(x, z);
 
   // --- Tree placement --------------------------------------------------------
   // osmium's complete_ways strategy keeps polygons that extend far past the
@@ -663,13 +649,12 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   // Small copses (kępy drzew): a handful of clustered trees in random open
   // ground — breaks up the empty fields the way real Polish countryside does.
   // Count scales with tile area (~11 on a 1 km tile); tune COPSE_DENSITY.
-  const insideForest = (x: number, z: number): boolean => world.forests.some((poly) => pointInPolygon(x, z, poly));
   const COPSE_DENSITY = 1 / 90000; // copses per m² of tile
   const copses = Math.round(world.sizeMeters * world.sizeMeters * COPSE_DENSITY);
   for (let c = 0; c < copses; c++) {
     const sx = (rng() - 0.5) * 2 * half;
     const sz = (rng() - 0.5) * 2 * half;
-    if (!plantable(sx, sz) || insideForest(sx, sz)) continue;
+    if (!plantable(sx, sz) || inForest(sx, sz)) continue;
     const groupKind = fieldKind();
     const n = 3 + Math.floor(rng() * 5); // 3–7 trees
     for (let i = 0; i < n; i++) {
@@ -1116,28 +1101,12 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   });
   addVegShader(grassMat, uniforms, 0.12, 0.6, false, false, false);
 
-  const forestBounds = world.forests.map(polygonBounds);
-  const inForest = (x: number, z: number): boolean => {
-    for (let i = 0; i < world.forests.length; i++) {
-      const fb = forestBounds[i];
-      if (x < fb.minX || x > fb.maxX || z < fb.minZ || z > fb.maxZ) continue;
-      if (pointInPolygon(x, z, world.forests[i])) return true;
-    }
-    return false;
-  };
-  // Mown lawns (park/village_green) → short tufts, no wildflowers. Meadow and
-  // generic open ground keep the taller flowery grass.
+  // (forest set already built up top.) Mown lawns (park/village_green) → short
+  // tufts, no wildflowers; meadow + generic open ground keep tall flowery grass.
   const grassKinds = world.grassKinds ?? [];
   const lawnPolys = world.grass.filter((_, i) => grassKinds[i] === "lawn");
-  const lawnBounds = lawnPolys.map(polygonBounds);
-  const inLawn = (x: number, z: number): boolean => {
-    for (let i = 0; i < lawnPolys.length; i++) {
-      const lb = lawnBounds[i];
-      if (x < lb.minX || x > lb.maxX || z < lb.minZ || z > lb.maxZ) continue;
-      if (pointInPolygon(x, z, lawnPolys[i])) return true;
-    }
-    return false;
-  };
+  const lawnSet = new PolygonSet(lawnPolys);
+  const inLawn = (x: number, z: number): boolean => lawnSet.contains(x, z);
 
   const tufts: Vec2[] = [];
   const tuftLawn: boolean[] = []; // index-aligned: short mown turf vs tall grass

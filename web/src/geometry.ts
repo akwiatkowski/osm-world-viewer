@@ -261,3 +261,144 @@ export function orientedBoundingBox(poly: Vec2[]): {
     ? { corners, longAxis: uAxis, shortAxis: vAxis, longLen: du, shortLen: dv, fill }
     : { corners, longAxis: vAxis, shortAxis: uAxis, longLen: dv, shortLen: du, fill };
 }
+
+/**
+ * A set of polygons with a uniform-grid spatial index for fast point-in-set
+ * tests. Building the world plants ~160k grass tufts and shades ~250k terrain
+ * vertices, each asking "which landuse polygon am I in?" — a linear scan over
+ * all polygons per query is the dominant build-time cost. This buckets each
+ * polygon (by its bounding box) into grid cells, so a query only tests the few
+ * polygons whose bbox overlaps the query cell.
+ *
+ * The bbox-overlap insert is conservative (a cell may list a polygon the point
+ * isn't actually inside) — correctness is preserved by the exact pointInPolygon
+ * test on each candidate; the grid only prunes far-away polygons.
+ */
+export class PolygonSet {
+  private readonly polys: Vec2[][];
+  private readonly bounds: { minX: number; minZ: number; maxX: number; maxZ: number }[];
+  private readonly cell: number;
+  private readonly originX: number;
+  private readonly originZ: number;
+  private readonly nx: number;
+  private readonly nz: number;
+  private readonly grid: number[][];
+
+  constructor(polys: Vec2[][], cell = 32) {
+    this.polys = polys;
+    this.cell = cell;
+    this.bounds = polys.map(polygonBounds);
+    let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity;
+    for (const b of this.bounds) {
+      if (b.minX < minX) minX = b.minX;
+      if (b.minZ < minZ) minZ = b.minZ;
+      if (b.maxX > maxX) maxX = b.maxX;
+      if (b.maxZ > maxZ) maxZ = b.maxZ;
+    }
+    this.originX = isFinite(minX) ? minX : 0;
+    this.originZ = isFinite(minZ) ? minZ : 0;
+    this.nx = polys.length ? Math.max(1, Math.ceil((maxX - this.originX) / cell) + 1) : 0;
+    this.nz = polys.length ? Math.max(1, Math.ceil((maxZ - this.originZ) / cell) + 1) : 0;
+    this.grid = Array.from({ length: this.nx * this.nz }, () => []);
+    for (let i = 0; i < polys.length; i++) {
+      const b = this.bounds[i];
+      const c0 = this.col(b.minX);
+      const c1 = this.col(b.maxX);
+      const r0 = this.row(b.minZ);
+      const r1 = this.row(b.maxZ);
+      for (let r = r0; r <= r1; r++) {
+        for (let c = c0; c <= c1; c++) this.grid[r * this.nx + c].push(i);
+      }
+    }
+  }
+
+  private col(x: number): number {
+    return Math.max(0, Math.min(this.nx - 1, Math.floor((x - this.originX) / this.cell)));
+  }
+
+  private row(z: number): number {
+    return Math.max(0, Math.min(this.nz - 1, Math.floor((z - this.originZ) / this.cell)));
+  }
+
+  /** True if (x, z) lies inside any polygon in the set. */
+  contains(x: number, z: number): boolean {
+    if (this.nx === 0) return false;
+    // Outside the overall extent → no polygon can contain it.
+    const cx = (x - this.originX) / this.cell;
+    const cz = (z - this.originZ) / this.cell;
+    if (cx < 0 || cz < 0 || cx >= this.nx || cz >= this.nz) return false;
+    const cellPolys = this.grid[(cz | 0) * this.nx + (cx | 0)];
+    for (const i of cellPolys) {
+      const b = this.bounds[i];
+      if (x < b.minX || x > b.maxX || z < b.minZ || z > b.maxZ) continue;
+      if (pointInPolygon(x, z, this.polys[i])) return true;
+    }
+    return false;
+  }
+}
+
+/**
+ * Line segments each with a squared "near" radius, grid-indexed for fast
+ * proximity tests (the "don't plant on the road" check runs per candidate over
+ * thousands of road segments otherwise). Each segment is bucketed into every
+ * cell its bounding box — expanded by its radius — overlaps.
+ */
+export class SegmentSet {
+  private readonly segs: { ax: number; az: number; bx: number; bz: number; rSq: number }[];
+  private readonly cell: number;
+  private readonly originX: number;
+  private readonly originZ: number;
+  private readonly nx: number;
+  private readonly nz: number;
+  private readonly grid: number[][];
+
+  constructor(segs: { ax: number; az: number; bx: number; bz: number; rSq: number }[], cell = 32) {
+    this.segs = segs;
+    this.cell = cell;
+    let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity;
+    for (const s of segs) {
+      const r = Math.sqrt(s.rSq);
+      minX = Math.min(minX, s.ax - r, s.bx - r);
+      minZ = Math.min(minZ, s.az - r, s.bz - r);
+      maxX = Math.max(maxX, s.ax + r, s.bx + r);
+      maxZ = Math.max(maxZ, s.az + r, s.bz + r);
+    }
+    this.originX = isFinite(minX) ? minX : 0;
+    this.originZ = isFinite(minZ) ? minZ : 0;
+    this.nx = segs.length ? Math.max(1, Math.ceil((maxX - this.originX) / cell) + 1) : 0;
+    this.nz = segs.length ? Math.max(1, Math.ceil((maxZ - this.originZ) / cell) + 1) : 0;
+    this.grid = Array.from({ length: this.nx * this.nz }, () => []);
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      const r = Math.sqrt(s.rSq);
+      const c0 = this.col(Math.min(s.ax, s.bx) - r);
+      const c1 = this.col(Math.max(s.ax, s.bx) + r);
+      const r0 = this.row(Math.min(s.az, s.bz) - r);
+      const r1 = this.row(Math.max(s.az, s.bz) + r);
+      for (let rr = r0; rr <= r1; rr++) {
+        for (let cc = c0; cc <= c1; cc++) this.grid[rr * this.nx + cc].push(i);
+      }
+    }
+  }
+
+  private col(x: number): number {
+    return Math.max(0, Math.min(this.nx - 1, Math.floor((x - this.originX) / this.cell)));
+  }
+
+  private row(z: number): number {
+    return Math.max(0, Math.min(this.nz - 1, Math.floor((z - this.originZ) / this.cell)));
+  }
+
+  /** True if (x, z) is within the near-radius of any segment. */
+  near(x: number, z: number): boolean {
+    if (this.nx === 0) return false;
+    const cx = (x - this.originX) / this.cell;
+    const cz = (z - this.originZ) / this.cell;
+    if (cx < 0 || cz < 0 || cx >= this.nx || cz >= this.nz) return false;
+    for (const i of this.grid[(cz | 0) * this.nx + (cx | 0)]) {
+      const s = this.segs[i];
+      if (distSqToSegment(x, z, s.ax, s.az, s.bx, s.bz) < s.rSq) return true;
+    }
+    return false;
+  }
+}

@@ -7,8 +7,10 @@ import {
   makeRng,
   orientedBoundingBox,
   pointInPolygon,
+  PolygonSet,
   polygonArea,
   scatterInPolygon,
+  SegmentSet,
   signedArea,
 } from "./geometry";
 import { densifyPath } from "./roads";
@@ -224,5 +226,51 @@ describe("densifyPath", () => {
       expect(step).toBeLessThanOrEqual(6.001);
     }
     expect(path[path.length - 1]).toEqual([30, 0]);
+  });
+});
+
+describe("PolygonSet", () => {
+  // Two separated 10×10 squares, placed far apart so the grid spans many cells.
+  const a: [number, number][] = [[0, 0], [10, 0], [10, 10], [0, 10]];
+  const b: [number, number][] = [[200, 200], [210, 200], [210, 210], [200, 210]];
+
+  it("matches a brute-force linear scan over random points", () => {
+    const polys = [a, b];
+    const set = new PolygonSet(polys, 16);
+    const brute = (x: number, z: number) => polys.some((p) => pointInPolygon(x, z, p));
+    const rng = makeRng(99);
+    for (let i = 0; i < 4000; i++) {
+      const x = rng() * 260 - 20;
+      const z = rng() * 260 - 20;
+      expect(set.contains(x, z)).toBe(brute(x, z));
+    }
+  });
+
+  it("handles obvious in/out cases and the empty set", () => {
+    const set = new PolygonSet([a, b], 16);
+    expect(set.contains(5, 5)).toBe(true);
+    expect(set.contains(205, 205)).toBe(true);
+    expect(set.contains(100, 100)).toBe(false); // gap between squares
+    expect(set.contains(-50, -50)).toBe(false); // outside extent
+    expect(new PolygonSet([]).contains(0, 0)).toBe(false);
+  });
+});
+
+describe("SegmentSet", () => {
+  it("matches a brute-force nearest-segment scan", () => {
+    const segs = [
+      { ax: 0, az: 0, bx: 50, bz: 0, rSq: 9 },   // within 3 m of the x-axis run
+      { ax: 100, az: 100, bx: 100, bz: 160, rSq: 4 }, // within 2 m
+    ];
+    const set = new SegmentSet(segs, 16);
+    const brute = (x: number, z: number) =>
+      segs.some((s) => distSqToSegment(x, z, s.ax, s.az, s.bx, s.bz) < s.rSq);
+    const rng = makeRng(7);
+    for (let i = 0; i < 4000; i++) {
+      const x = rng() * 200 - 20;
+      const z = rng() * 220 - 20;
+      expect(set.near(x, z)).toBe(brute(x, z));
+    }
+    expect(new SegmentSet([]).near(0, 0)).toBe(false);
   });
 });

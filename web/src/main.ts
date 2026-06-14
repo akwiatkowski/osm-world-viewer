@@ -15,6 +15,7 @@ import { buildBuildings } from "./buildings";
 import { createPost, type LookMode } from "./effects";
 import { buildCemeteries } from "./cemeteries";
 import { buildFences } from "./fences";
+import { buildLandmarks } from "./landmarks";
 import { buildLabels } from "./labels";
 import { buildLamps } from "./lamps";
 import { buildPowerLines } from "./power";
@@ -125,6 +126,9 @@ async function init(): Promise<void> {
 
   // Cemeteries: headstones + a low perimeter wall (landuse=cemetery).
   scene.add(buildCemeteries(world, (x, z) => terrain.heightAt(x, z)));
+
+  // man_made landmarks (water towers, silos, chimneys, masts) + wayside POIs.
+  scene.add(buildLandmarks(world, (x, z) => terrain.heightAt(x, z)));
 
   // Property boundaries: fences, walls, hedges (only walls collide).
   const fences = buildFences(world, (x, z) => terrain.heightAt(x, z));

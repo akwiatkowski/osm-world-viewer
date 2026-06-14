@@ -160,6 +160,11 @@ SCRUB_TAGS = {("natural", "scrub")}
 ORCHARD_TAGS = {("landuse", "orchard")}
 VINEYARD_TAGS = {("landuse", "vineyard")}
 
+# man_made vertical landmarks + historic wayside POIs (node-tagged), rendered as
+# simple geometry (cylinders / a small cross). The kind string drives the shape.
+MANMADE_LANDMARKS = {"water_tower", "silo", "chimney", "mast", "tower", "communications_tower", "storage_tank"}
+HISTORIC_POIS = {"wayside_shrine", "wayside_cross"}
+
 # barrier=* values we render as line barriers, and a default height (m) each.
 # Polish property boundaries: masonry walls (mur) ~1.8 m, fences (płot) ~1.5 m,
 # clipped hedges (żywopłot) ~1.2 m. OSM `height` tag overrides when present.
@@ -726,6 +731,7 @@ class WorldHandler(osmium.SimpleHandler):
         self.stations = []     # railway=station/halt nodes (named points)
         self.platforms = []    # railway=platform ways/areas
         self.tree_rows = []    # natural=tree_row lines (rows of trees)
+        self.landmarks = []    # man_made/historic point landmarks (lat, lon, kind)
 
     def node(self, n):
         tags = dict(n.tags)
@@ -737,6 +743,10 @@ class WorldHandler(osmium.SimpleHandler):
             self.lamps.append((n.location.lat, n.location.lon))
         elif tags.get("railway") in ("station", "halt"):
             self.stations.append((n.location.lat, n.location.lon, tags))
+        elif tags.get("man_made") in MANMADE_LANDMARKS:
+            self.landmarks.append((n.location.lat, n.location.lon, tags["man_made"]))
+        elif tags.get("historic") in HISTORIC_POIS:
+            self.landmarks.append((n.location.lat, n.location.lon, tags["historic"]))
 
     def way(self, w):
         tags = dict(w.tags)
@@ -984,6 +994,11 @@ def build_world(cfg, osm, heights, cols, rows, center_elev, backdrop=None, parce
         "service": r["tags"].get("service"),
     } for r in osm.rails]
 
+    landmarks = []
+    for la, lo, kind in getattr(osm, "landmarks", []):
+        x, z = latlon_to_local(la, lo, lat, lon)
+        landmarks.append({"x": round(x, 2), "z": round(z, 2), "kind": kind})
+
     def _is_area(coords, tags):
         return tags.get("area") == "yes" or (len(coords) >= 4 and coords[0] == coords[-1])
 
@@ -1040,6 +1055,7 @@ def build_world(cfg, osm, heights, cols, rows, center_elev, backdrop=None, parce
         "trees": [[round(x, 2), round(z, 2)] for x, z in
                   (latlon_to_local(la, lo, lat, lon) for la, lo in osm.trees)],
         "treeRows": [to_local_path(t["coords"], lat, lon) for t in getattr(osm, "tree_rows", [])],
+        "landmarks": landmarks,
         "lamps": [[round(x, 2), round(z, 2)] for x, z in
                   (latlon_to_local(la, lo, lat, lon) for la, lo in osm.lamps)],
     }

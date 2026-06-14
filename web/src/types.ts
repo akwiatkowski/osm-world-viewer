@@ -40,6 +40,15 @@ export interface RoadData {
   name: string | null;
 }
 
+/** man_made vertical landmark / historic wayside POI point — simple geometry. */
+export interface LandmarkData {
+  x: number;
+  z: number;
+  /** water_tower | silo | chimney | mast | tower | communications_tower |
+   *  storage_tank | wayside_shrine | wayside_cross */
+  kind: string;
+}
+
 export interface WaterwayData {
   path: Vec2[];
   width: number;
@@ -127,6 +136,8 @@ export interface WorldData {
   trees: Vec2[];
   /** natural=tree_row lines — trees planted along them (older worlds omit it). */
   treeRows?: Vec2[][];
+  /** man_made landmarks + historic wayside POIs (older worlds omit it). */
+  landmarks?: LandmarkData[];
   lamps: Vec2[];
   /** barrier=fence/wall/hedge lines (older worlds omit it). */
   barriers?: BarrierData[];

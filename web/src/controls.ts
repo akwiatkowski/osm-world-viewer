@@ -60,6 +60,8 @@ export interface PanelBindings {
   powerLines: boolean;
   /** Initial visibility of the plot-border / fence toggle. */
   borders: boolean;
+  /** Initial enabled state of moving traffic. */
+  traffic: boolean;
   quality: QualityInitial;
   setHours(h: number): void;
   setDayOfYear(d: number): void;
@@ -70,6 +72,7 @@ export interface PanelBindings {
   setLabels(b: boolean): void;
   setPowerLines(b: boolean): void;
   setBorders(b: boolean): void;
+  setTraffic(b: boolean): void;
   setWindDirDeg(deg: number): void;
   setWindBase(v: number): void;
   setFogScale(v: number): void;
@@ -272,6 +275,7 @@ export class ControlPanel {
     set("#c-adaptive", q.adaptive);
     set("#c-power", this.b.powerLines);
     set("#c-borders", this.b.borders);
+    set("#c-traffic", this.b.traffic);
     this.el.fog.value = String(Math.round(q.fogScale * 100));
     this.el.windDir.value = String(Math.round(this.b.windDirDeg));
     // windStr is synced from live wind.base by update() once the panel opens.
@@ -294,6 +298,7 @@ export class ControlPanel {
     on("#c-labels", "change", (e) => b.setLabels(e.checked));
     on("#c-power", "change", (e) => b.setPowerLines(e.checked));
     on("#c-borders", "change", (e) => b.setBorders(e.checked));
+    on("#c-traffic", "change", (e) => b.setTraffic(e.checked));
 
     // Places browse: voivodeship → gmina → place list, re-sortable.
     on("#c-voi", "change", (e) => { this.selVoi = e.value; this.selGmina = "*"; this.populateGminas(); this.renderPlaceList(); });
@@ -465,6 +470,7 @@ export class ControlPanel {
       <label class="ck"><input type="checkbox" id="c-labels"> Place &amp; street labels (L)</label>
       <label class="ck"><input type="checkbox" id="c-power"> Power lines</label>
       <label class="ck"><input type="checkbox" id="c-borders"> Plot borders / fences</label>
+      <label class="ck"><input type="checkbox" id="c-traffic"> Moving traffic (V)</label>
 
       <div class="grp">Wind</div>
       <label>Direction <input type="range" id="c-winddir" min="0" max="360" step="1" value="0"></label>

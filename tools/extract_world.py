@@ -509,6 +509,20 @@ def grass_subkind(tags):
     return "lawn" if set(tags.items()) & LAWN_TAGS else "meadow"
 
 
+def forest_leaf(tags):
+    """OSM leaf_type → 'broadleaf' | 'needleleaf' | 'mixed' | None (unknown).
+    Drives which tree species the renderer scatters in this forest instead of a
+    fixed random mix. natural=wood with no leaf_type stays None (mixed)."""
+    lt = tags.get("leaf_type", "")
+    if lt in ("broadleaved", "broadleaf"):
+        return "broadleaf"
+    if lt in ("needleleaved", "needleleaf"):
+        return "needleleaf"
+    if lt == "mixed":
+        return "mixed"
+    return None
+
+
 def barrier_kind(tags):
     """Classify a barrier=* way into (kind, default_height) or None to skip."""
     return BARRIER_KINDS.get(tags.get("barrier", ""))
@@ -991,6 +1005,9 @@ def build_world(cfg, osm, heights, cols, rows, center_elev, backdrop=None, parce
         "buildings": buildings,
         "roads": roads,
         "forests": rings("forest"),
+        # Per-forest leaf type (broadleaf|needleleaf|mixed|null), index-aligned
+        # with "forests" — biases the tree species the renderer scatters.
+        "forestLeaf": [forest_leaf(a["tags"]) for a in osm.areas.get("forest", [])],
         "grass": rings("grass"),
         # Per-grass-polygon subkind (lawn|meadow), index-aligned with "grass".
         "grassKinds": [grass_subkind(a["tags"]) for a in osm.areas["grass"]],

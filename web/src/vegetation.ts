@@ -625,11 +625,18 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
   const fieldKind = (): TreeKind => (rng() < 0.65 ? "decid" : "birch");
 
   let treeSpots: { x: number; z: number; kind: TreeKind; orchard?: boolean }[] = [];
-  for (const forest of world.forests) {
+  world.forests.forEach((forest, fi) => {
+    // Bias species by OSM leaf_type: needleleaf → conifers, broadleaf → decid/birch,
+    // mixed/unknown → the default mix. So a tagged pine wood reads as conifers.
+    const leaf = world.forestLeaf?.[fi] ?? null;
+    const kindFn: () => TreeKind =
+      leaf === "needleleaf" ? () => "conifer"
+      : leaf === "broadleaf" ? () => (rng() < 0.72 ? "decid" : "birch")
+      : forestKind;
     for (const [x, z] of scatterInPolygon(forest, FOREST_SPACING, rng, plantable)) {
-      treeSpots.push({ x, z, kind: forestKind() });
+      treeSpots.push({ x, z, kind: kindFn() });
     }
-  }
+  });
   for (const [x, z] of world.trees) {
     if (plantable(x, z)) treeSpots.push({ x, z, kind: treeRowKind() });
   }

@@ -106,6 +106,8 @@ export interface WorldData {
   buildings: BuildingData[];
   roads: RoadData[];
   forests: Vec2[][];
+  /** Per-forest OSM leaf_type, index-aligned with `forests` (older worlds omit it). */
+  forestLeaf?: ("broadleaf" | "needleleaf" | "mixed" | null)[];
   grass: Vec2[][];
   /** Per-grass-polygon subkind, index-aligned with `grass` (older worlds omit it). */
   grassKinds?: ("meadow" | "lawn")[];

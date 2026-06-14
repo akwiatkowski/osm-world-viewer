@@ -107,6 +107,7 @@ function addVegShader(
   backlit: boolean,
   lod: boolean, // canopy distance LOD (Stage C) — needs baked aInstPos
   autumn = false, // colorNode: per-tree autumn hue (leaf canopies)
+  blade = false, // grass/weed cards: tip gradient + base AO + sun backlight
 ): void {
   // ADR-12 Phase 2, Stage A: wind sway (positionNode) + leaf backlight
   // (emissiveNode). Both leave the color/alpha path NATIVE so alpha-tested leaf
@@ -148,7 +149,7 @@ function addVegShader(
   // Leaf backlight (additive emissive — does NOT replace color/alpha): glow when
   // the sun sits behind the canopy relative to the camera. positionViewDirection
   // points surface→camera and aligns with the sun's travel dir in that case.
-  if (backlit) {
+  if (backlit || blade) {
     mat.emissiveNode = Fn(() => {
       const bl = positionViewDirection.dot(uniforms.uSunDirView).clamp(0.0, 1.0).pow(4.0);
       return uniforms.uSunColor.mul(uniforms.uBacklit.mul(bl));
@@ -160,13 +161,20 @@ function addVegShader(
   // and feed the map alpha to opacityNode so alpha-tested leaf cutouts survive. The
   // node material still layers instanceColor/vertexColor on top. normalWorld.y is
   // the up-facing mask (trees rotate only about Y, so it reads as "snow on top").
-  if (snowOnTop || autumn) {
+  if (snowOnTop || autumn || blade) {
     const map = mat.map;
     mat.colorNode = Fn(() => {
       const albedo = map ? materialColor.mul(texture(map, uv()).rgb) : materialColor;
-      const afterAutumn = autumn
-        ? mix(albedo, attribute("aAutumnColor", "vec3"), uniforms.uAutumn.mul(0.85))
+      // Vertical blade shade over the seasonal colour: a darker, greener,
+      // ambient-occluded ROOT lifting to a lighter, slightly warmer sunlit TIP.
+      // Card local y is 0 at the base, 1 at the tip (crossedCardGeometry).
+      const t = positionLocal.y.clamp(0.0, 1.0);
+      const bladed = blade
+        ? albedo.mul(mix(float(0.55), float(1.15), t)).mul(mix(vec3(0.85, 1.0, 0.78), vec3(1.05, 1.0, 0.82), t))
         : albedo;
+      const afterAutumn = autumn
+        ? mix(bladed, attribute("aAutumnColor", "vec3"), uniforms.uAutumn.mul(0.85))
+        : bladed;
       return snowOnTop
         ? mix(afterAutumn, vec3(0.95, 0.96, 0.98), uniforms.uSnow.mul(smoothstep(0.15, 0.7, normalWorld.y)).clamp(0.0, 1.0))
         : afterAutumn;
@@ -1085,7 +1093,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     side: THREE.DoubleSide,
     roughness: 1.0, // fully matte — the restored IBL gave grass a wet specular sheen
   });
-  addVegShader(grassMat, uniforms, 0.12, 0.6, false, false, false);
+  addVegShader(grassMat, uniforms, 0.12, 0.6, false, false, false, false, true); // blade: tip gradient + AO + backlight
 
   // (forest set already built up top.) Mown lawns (park/village_green) → short
   // tufts, no wildflowers; meadow + generic open ground keep tall flowery grass.
@@ -1224,7 +1232,7 @@ export function buildVegetation(world: WorldData, heightAt: (x: number, z: numbe
     color: 0x5d7a36,
     roughness: 0.9,
   });
-  addVegShader(weedMat, uniforms, 0.14, 0.9, false, false, false); // tall sway, no snow
+  addVegShader(weedMat, uniforms, 0.14, 0.9, false, false, false, false, true); // tall sway + blade shade
   let weedMesh: THREE.InstancedMesh | null = null;
   if (weedSpots.length > 0) {
     const c = new THREE.Color();

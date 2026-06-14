@@ -1,5 +1,7 @@
 /**
- * Shape of world.json produced by tools/extract_world.py.
+ * Shape of the 3D scene (WorldData) — historically world.json from
+ * tools/extract_world.py, now scene.json.gz from the Miasteczko geo-extractor's
+ * render3d engine. The schema is identical (golden-gated for parity).
  *
  * All coordinates are local meters relative to the configured center:
  * +X = east, +Z = south (so -Z = north, matching Three.js camera-forward).
@@ -154,13 +156,21 @@ export interface WorldData {
 }
 
 /**
- * One prepared place, as written to places/<slug>/meta.json and aggregated into
- * manifest.json by the extractor. Drives the voivodeship → gmina → place browse
- * tree in the control panel. `population` is null for villages the catalog
- * doesn't track; `province`/`communeName` are null when no catalog match.
+ * One prepared place. Drives the voivodeship → gmina → place browse tree in the
+ * control panel. `population` is null for villages the catalog doesn't track;
+ * `province`/`communeName` are null when no catalog match.
+ *
+ * Sourced from the Miasteczko geo-extractor's manifest.json (`cells[]`), which is
+ * keyed by quantized coordinate `cell` rather than slug — so we derive a stable
+ * `slug` from the label client-side and carry the raw `cell` for building URLs.
+ * Catalog fields the new manifest doesn't carry (province/commune/population)
+ * are null until the extractor surfaces them.
  */
 export interface PlaceMeta {
+  /** Stable id used in ?place= — slugified from `name` (Polish diacritics folded). */
   slug: string;
+  /** Quantized coordinate cell key, e.g. "52.809_16.176" — the on-disk bundle dir. */
+  cell: string;
   name: string;
   lat: number;
   lon: number;
@@ -182,7 +192,26 @@ export interface PlaceMeta {
   kind: string;
 }
 
-/** manifest.json: every prepared place the dev server can serve. */
+/**
+ * One entry in the geo-extractor's manifest.json `cells[]`. Keyed by quantized
+ * coordinate `cell`; `engines_present` lists which extractor engines ran — only
+ * cells that include "render3d" carry a scene this viewer can load.
+ */
+export interface ManifestCell {
+  cell: string;
+  label: string;
+  center: { lat: number; lon: number };
+  bbox: {
+    min_lon: number;
+    max_lon: number;
+    min_lat: number;
+    max_lat: number;
+  };
+  extent_m: number;
+  engines_present: string[];
+}
+
+/** manifest.json written by the Miasteczko geo-extractor. */
 export interface Manifest {
-  places: PlaceMeta[];
+  cells: ManifestCell[];
 }

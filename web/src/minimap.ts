@@ -34,8 +34,11 @@ export class Minimap {
 
   /**
    * @param container the panel slot the map renders into.
-   * @param tileBase URL prefix where this place's slippy tiles live (e.g.
-   *   "./data/places/<slug>/tiles"). The extractor copies them there.
+   * @param tileBase URL prefix where this cell's slippy tiles live (e.g.
+   *   "./data/<cell>/render3d/tiles"). The geo-extractor's basemap engine is
+   *   deferred, so this dir is usually absent — tile fetches 404, each tile is
+   *   marked "missing", and the map degrades to a flat land-color fill (no
+   *   hard-fail).
    * @param onTeleport called with local meters (x, z) when the map is clicked.
    */
   constructor(

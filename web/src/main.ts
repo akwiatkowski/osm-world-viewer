@@ -26,11 +26,10 @@ import { buildReeds } from "./reeds";
 import { buildRoads } from "./roads";
 import { buildTraffic } from "./traffic";
 import { ControlPanel } from "./controls";
-import { loadManifest, resolveSlug, tileBase, worldUrl } from "./places";
+import { loadManifest, loadWorld, resolvePlace, tileBase } from "./places";
 import { SEASONS, seasonForDay, type Seasonal } from "./season";
 import { DayNight } from "./sky";
 import { Terrain } from "./terrain";
-import type { WorldData } from "./types";
 import { Hud, showError } from "./ui";
 import { buildVegetation } from "./vegetation";
 import { buildWater } from "./water";
@@ -88,17 +87,15 @@ async function init(): Promise<void> {
   // ?place=<slug> query picks one (default: the first). Switching place in the
   // panel just sets the query and reloads — the scene is built once at startup.
   const manifest = await loadManifest();
-  const requestedSlug = new URLSearchParams(location.search).get("place");
-  const slug = resolveSlug(manifest, requestedSlug);
-  if (!slug) {
-    throw new Error("No places extracted yet — add places to config.json and run `make extract`.");
+  const requestedPlace = new URLSearchParams(location.search).get("place");
+  const place = resolvePlace(manifest, requestedPlace);
+  if (!place) {
+    throw new Error("No cells extracted yet — run the Miasteczko extractor (engines=[:render3d]).");
   }
+  const slug = place.slug;
 
   const [world] = await Promise.all([
-    fetch(worldUrl(slug)).then((r) => {
-      if (!r.ok) throw new Error(`world for "${slug}" missing (${r.status}) — run tools/extract_world.py first`);
-      return r.json() as Promise<WorldData>;
-    }),
+    loadWorld(place.cell),
     RAPIER.init(),
   ]);
 
@@ -386,7 +383,7 @@ async function init(): Promise<void> {
   // it teleports: clamp to the tile (terrain collider only covers it) and snap
   // to the ground, keeping the current facing.
   const teleHalf = world.sizeMeters / 2;
-  const minimap = new Minimap(world.lat, world.lon, panel.minimapContainer(), tileBase(slug), (x, z) => {
+  const minimap = new Minimap(world.lat, world.lon, panel.minimapContainer(), tileBase(place.cell), (x, z) => {
     const cx = THREE.MathUtils.clamp(x, -teleHalf, teleHalf);
     const cz = THREE.MathUtils.clamp(z, -teleHalf, teleHalf);
     player.teleport(new THREE.Vector3(cx, terrain.heightAt(cx, cz) + 1.5, cz));

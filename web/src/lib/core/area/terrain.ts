@@ -38,7 +38,7 @@ function streamBedDepth(width: number): number {
 const STREAM_BANK_FALLOFF = 3.0;
 
 /** Terrain under a road/rail is flattened this far beyond its physical width. */
-const PATH_FLATTEN_MARGIN = 1.2;
+const PATH_FLATTEN_MARGIN = 2.0;
 /** How wide the terrain shelf is for a mainline rail bed. */
 const RAIL_BED_WIDTH = 3.6;
 /** How wide the terrain shelf is for a service/siding rail bed. */

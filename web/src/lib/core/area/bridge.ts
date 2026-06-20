@@ -8,8 +8,9 @@ import type { Vec2, WorldData } from "@world-viewer/types";
 
 const BRIDGE_DECK_EXTRA_W = 0.6;
 const BRIDGE_DECK_THICK = 0.25;
-const PIER_SPACING = 12;
-const PIER_W = 0.55;
+const PIER_SPACING = 14;
+const PIER_W = 0.7;
+const MAX_PIER_HEIGHT = 12;
 
 /**
  * Mark path indices that cross water. A bridge span runs from the last dry
@@ -88,7 +89,8 @@ export function buildBridgeGeometry(
       const z = startPt[1] * (1 - t) + endPt[1] * t;
       const surfaceY = y[Math.round(span.start + t * (span.end - span.start))];
       const groundY = terrain.heightAt(x, z);
-      if (surfaceY - groundY < 0.5) continue;
+      const h = surfaceY - groundY;
+      if (h < 1.0 || h > MAX_PIER_HEIGHT) continue; // skip short piers and absurdly tall ones
       const off = positions.length / 3;
       const half = PIER_W / 2;
       positions.push(

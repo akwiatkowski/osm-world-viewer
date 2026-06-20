@@ -1,4 +1,8 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // The three -> three/webgpu alias must NOT apply under Vitest: three.webgpu's
 // module-load code touches GPU globals (GPUShaderStage) that don't exist in
@@ -20,7 +24,11 @@ export default defineConfig({
     // killed ?webgpu=1). `three/webgpu` and `three/tsl` are different specifiers,
     // unaffected. tsc is NOT affected by this alias — core types are identical
     // across the two @types/three entrypoints (same ../src/* declarations).
-    alias: isTest ? [] : [{ find: /^three$/, replacement: "three/webgpu" }],
+    alias: [
+      { find: "@world-viewer", replacement: path.resolve(__dirname, "src/lib") },
+      { find: "@world-viewer-app", replacement: path.resolve(__dirname, "src/app") },
+      ...(isTest ? [] : [{ find: /^three$/, replacement: "three/webgpu" }]),
+    ],
     dedupe: ["three"],
   },
   build: {

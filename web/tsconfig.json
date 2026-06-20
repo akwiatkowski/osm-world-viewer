@@ -11,7 +11,12 @@
     "skipLibCheck": true,
     "esModuleInterop": true,
     "isolatedModules": true,
-    "noEmit": true
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@world-viewer/*": ["src/lib/*"],
+      "@world-viewer-app/*": ["src/app/*"]
+    }
   },
   "include": ["src"]
 }

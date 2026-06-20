@@ -8,7 +8,8 @@ import { MeshStandardNodeMaterial } from "three/webgpu";
 import { attribute, float, Fn, mix, positionWorld, sin, smoothstep, uniform, vec2, vec3 } from "three/tsl";
 import type { Node, ShaderNodeObject } from "three/tsl";
 import type { Vec2, WaterwayData, WorldData } from "@world-viewer/types";
-import { distSqToPolyline, makeRng, pointInPolygon, PolygonSet, polygonBounds } from "@world-viewer/geometry";
+import { densifyPath, distSqToPolyline, makeRng, pointInPolygon, PolygonSet, polygonBounds, projectToPolyline } from "@world-viewer/geometry";
+import { computeBridgeSpans } from "@world-viewer/core/area/bridge";
 import type { SeasonAppearance } from "@world-viewer/core/atmosphere/season";
 import { groundMaps } from "@world-viewer/textures";
 import { csNoise, sampleScaled } from "@world-viewer/tsl-helpers";
@@ -36,6 +37,15 @@ function streamBedDepth(width: number): number {
 /** How far beyond the water's edge the bank slopes back to grade (meters). */
 const STREAM_BANK_FALLOFF = 3.0;
 
+/** Terrain under a road/rail is flattened this far beyond its physical width. */
+const PATH_FLATTEN_MARGIN = 1.2;
+/** How wide the terrain shelf is for a mainline rail bed. */
+const RAIL_BED_WIDTH = 3.6;
+/** How wide the terrain shelf is for a service/siding rail bed. */
+const RAIL_SERVICE_BED_WIDTH = 2.8;
+/** Vertical clearance of a bridge deck above the water surface (m). */
+const BRIDGE_CLEARANCE = 2.2;
+
 export class Terrain {
   readonly mesh: THREE.Mesh;
   readonly cols: number;
@@ -43,7 +53,7 @@ export class Terrain {
   readonly resolution: number;
   readonly width: number;
   readonly depth: number;
-  /** Mutable copy of heights — water carving happens before mesh build. */
+  /** Mutable copy of heights — water carving and road flattening happen before mesh build. */
   private readonly heights: Float32Array;
   /**
    * Per-water-polygon surface level computed during carving. A `null` entry
@@ -51,6 +61,8 @@ export class Terrain {
    * than sitting at one flat level (see {@link carveWaterBed}).
    */
   readonly waterLevels: (number | null)[];
+  /** Keep the world for bridge-span queries passed to road/rail builders. */
+  private readonly world: WorldData;
 
   /** Season + cloud-shadow uniform nodes driving the ground colorNode (ADR-12
    *  Phase 2). setSeason / setCloudShadow write their `.value`. */
@@ -63,6 +75,7 @@ export class Terrain {
 
   constructor(world: WorldData) {
     const t = world.terrain;
+    this.world = world;
     this.cols = t.cols;
     this.rows = t.rows;
     this.resolution = t.resolution;
@@ -72,6 +85,9 @@ export class Terrain {
 
     this.waterLevels = world.water.map((poly) => this.carveWaterBed(poly));
     for (const ww of world.waterways) this.carveStreamBed(ww);
+
+    this.flattenPaths();
+
     this.mesh = this.buildMesh(world);
   }
 
@@ -186,6 +202,104 @@ export class Terrain {
         this.heights[r * this.cols + c] -= depth * s;
       }
     }
+  }
+
+  /**
+   * Flatten the terrain under roads and rails so the terrain grid never pokes
+   * above the travelled surface. Bridge spans are left untouched — the deck is
+   * raised above the water by the road/rail builder.
+   */
+  private flattenPaths(): void {
+    const base = new Float32Array(this.heights);
+    const sampleBase = (x: number, z: number): number => {
+      const fc = ((x + this.width / 2) / this.width) * (this.cols - 1);
+      const fr = ((z + this.depth / 2) / this.depth) * (this.rows - 1);
+      const c0 = Math.max(0, Math.min(this.cols - 2, Math.floor(fc)));
+      const r0 = Math.max(0, Math.min(this.rows - 2, Math.floor(fr)));
+      const dc = Math.max(0, Math.min(1, fc - c0));
+      const dr = Math.max(0, Math.min(1, fr - r0));
+      const i = r0 * this.cols + c0;
+      return (
+        base[i] * (1 - dc) * (1 - dr) +
+        base[i + 1] * dc * (1 - dr) +
+        base[i + this.cols] * (1 - dc) * dr +
+        base[i + this.cols + 1] * dc * dr
+      );
+    };
+
+    const requests: Array<{ path: Vec2[]; width: number; lift: number; spans: Array<{ start: number; end: number }> }> = [];
+    for (const road of this.world.roads) {
+      requests.push({ path: road.path, width: road.width, lift: 0, spans: computeBridgeSpans(road.path, this.world) });
+    }
+    for (const rail of this.world.rails ?? []) {
+      const width = rail.service ? RAIL_SERVICE_BED_WIDTH : RAIL_BED_WIDTH;
+      requests.push({ path: rail.path, width, lift: 0, spans: computeBridgeSpans(rail.path, this.world) });
+    }
+
+    for (const req of requests) {
+      if (req.path.length < 2) continue;
+      const step = this.resolution / 2;
+      const dense = densifyPath(req.path, step);
+      const spanSegs = new Set<number>();
+      for (const s of req.spans) {
+        for (let k = s.start; k < s.end; k++) spanSegs.add(k);
+      }
+      const half = req.width / 2 + PATH_FLATTEN_MARGIN;
+      const halfInner = req.width / 2;
+
+      const { minX, minZ, maxX, maxZ } = polygonBounds(dense);
+      const c0 = Math.max(0, Math.floor(((minX - half + this.width / 2) / this.width) * (this.cols - 1)));
+      const c1 = Math.min(this.cols - 1, Math.ceil(((maxX + half + this.width / 2) / this.width) * (this.cols - 1)));
+      const r0 = Math.max(0, Math.floor(((minZ - half + this.depth / 2) / this.depth) * (this.rows - 1)));
+      const r1 = Math.min(this.rows - 1, Math.ceil(((maxZ + half + this.depth / 2) / this.depth) * (this.rows - 1)));
+
+      for (let r = r0; r <= r1; r++) {
+        for (let c = c0; c <= c1; c++) {
+          const x = this.colX(c);
+          const z = this.rowZ(r);
+          const proj = projectToPolyline(x, z, dense);
+          if (!proj) continue;
+          const dx = x - proj.x;
+          const dz = z - proj.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist > half) continue;
+          if (spanSegs.has(proj.seg)) continue;
+
+          const target = sampleBase(proj.x, proj.z) + req.lift;
+          const i = r * this.cols + c;
+          // smoothstep blend: full flatten at the inner width, taper to 0 at margin.
+          const t = dist <= halfInner ? 1 : 1 - (dist - halfInner) / PATH_FLATTEN_MARGIN;
+          const blend = t * t * (3 - 2 * t);
+          this.heights[i] = this.heights[i] * (1 - blend) + target * blend;
+        }
+      }
+    }
+  }
+
+  /**
+   * Compute the bridge-deck Y for a road/rail bridge span. The deck sits above
+   * the higher of the two land anchors plus a clearance; it follows a straight
+   * chord between anchors so the bridge reads as level even over a sloped river.
+   */
+  bridgeDeckHeight(path: Vec2[], span: { start: number; end: number }): { y0: number; y1: number } {
+    const landY = (idx: number): number => {
+      const [x, z] = path[idx];
+      let y = this.heightAt(x, z);
+      // If the anchor is itself in/near water, lift it to the local water surface.
+      for (let wi = 0; wi < this.world.water.length; wi++) {
+        if (pointInPolygon(x, z, this.world.water[wi]) && this.waterLevels[wi] !== null) {
+          y = Math.max(y, this.waterLevels[wi] as number);
+        }
+      }
+      for (const ww of this.world.waterways) {
+        const dSq = distSqToPolyline(x, z, ww.path);
+        if (dSq < (ww.width / 2 + 1.0) ** 2) {
+          y = Math.max(y, this.heightAt(x, z) + streamBedDepth(ww.width));
+        }
+      }
+      return y + BRIDGE_CLEARANCE;
+    };
+    return { y0: landY(span.start), y1: landY(span.end) };
   }
 
   private buildMesh(world: WorldData): THREE.Mesh {

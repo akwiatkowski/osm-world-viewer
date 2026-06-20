@@ -96,10 +96,10 @@ export async function createWorldViewer(options: WorldViewerOptions): Promise<Wo
   const buildings = buildBuildings(world, heightAt);
   scene.add(buildings.group);
 
-  const roads = buildRoads(world, heightAt);
+  const roads = buildRoads(world, terrain);
   scene.add(roads);
 
-  const rails = buildRails(world, heightAt);
+  const rails = buildRails(world, terrain);
   scene.add(rails);
 
   const vegetation = buildVegetation(world, heightAt);

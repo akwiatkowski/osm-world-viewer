@@ -112,6 +112,43 @@ export function distSqToPolyline(px: number, pz: number, path: Vec2[]): number {
 }
 
 /**
+ * Project a point onto a polyline. Returns the closest point on the line,
+ * the parametric t along the closest segment, and the segment index.
+ * Used by terrain flattening to snap grid vertices to a road/rail corridor.
+ */
+export function projectToPolyline(px: number, pz: number, path: Vec2[]): { x: number; z: number; t: number; seg: number } | null {
+  if (path.length === 0) return null;
+  if (path.length === 1) return { x: path[0][0], z: path[0][1], t: 0, seg: 0 };
+  let best = Infinity;
+  let bestX = path[0][0];
+  let bestZ = path[0][1];
+  let bestT = 0;
+  let bestSeg = 0;
+  for (let i = 0; i < path.length - 1; i++) {
+    const [ax, az] = path[i];
+    const [bx, bz] = path[i + 1];
+    const abx = bx - ax;
+    const abz = bz - az;
+    const lenSq = abx * abx + abz * abz;
+    let t = lenSq > 0 ? ((px - ax) * abx + (pz - az) * abz) / lenSq : 0;
+    t = Math.max(0, Math.min(1, t));
+    const x = ax + abx * t;
+    const z = az + abz * t;
+    const dx = px - x;
+    const dz = pz - z;
+    const dSq = dx * dx + dz * dz;
+    if (dSq < best) {
+      best = dSq;
+      bestX = x;
+      bestZ = z;
+      bestT = t;
+      bestSeg = i;
+    }
+  }
+  return { x: bestX, z: bestZ, t: bestT, seg: bestSeg };
+}
+
+/**
  * Build a ribbon (triangle strip as indexed quads) along a polyline.
  * Used for roads and waterways. Joints use the angle-bisector (miter) so
  * consecutive segments meet without gaps; miter length is clamped to avoid
@@ -122,10 +159,10 @@ export function distSqToPolyline(px: number, pz: number, path: Vec2[]): number {
  * (for UV mapping: u across [0..1], v = meters traveled).
  */
 export function buildRibbon(path: Vec2[], width: number): {
-  pairs: { lx: number; lz: number; rx: number; rz: number; dist: number }[];
+  pairs: { lx: number; lz: number; rx: number; rz: number; dist: number; i: number }[];
 } {
   const half = width / 2;
-  const pairs: { lx: number; lz: number; rx: number; rz: number; dist: number }[] = [];
+  const pairs: { lx: number; lz: number; rx: number; rz: number; dist: number; i: number }[] = [];
   let dist = 0;
 
   for (let i = 0; i < path.length; i++) {
@@ -168,7 +205,7 @@ export function buildRibbon(path: Vec2[], width: number): {
     if (i > 0 && pairs.length > 0) {
       dist += Math.hypot(x - path[i - 1][0], z - path[i - 1][1]);
     }
-    pairs.push({ lx: x + px, lz: z + pz, rx: x - px, rz: z - pz, dist });
+    pairs.push({ lx: x + px, lz: z + pz, rx: x - px, rz: z - pz, dist, i });
   }
   return { pairs };
 }

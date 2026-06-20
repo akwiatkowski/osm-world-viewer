@@ -5,43 +5,41 @@
  * rusty rails, platforms) — a handful of draw calls for the whole network.
  *
  * Station *names* are floating labels (see labels.ts); this module is the
- * physical track. Geometry reuses the same terrain-following ribbon machinery
- * as roads/fences. Disused/abandoned lines render weathered (mossy bed, rusty
- * rail) so a closed branch reads differently from a live main line.
+ * physical track. Disused/abandoned lines render weathered (mossy bed, rusty
+ * rail). Track crossing water is lifted onto a bridge deck with piers, matching
+ * the road bridge treatment.
  */
 
 import * as THREE from "three";
 import { buildRibbon, densifyPath } from "@world-viewer/geometry";
 import { railBedTexture } from "@world-viewer/textures";
-import type { PlatformData, RailData, Vec2, WorldData } from "@world-viewer/types";
+import type { Vec2, WorldData } from "@world-viewer/types";
+import type { Terrain } from "@world-viewer/core/area/terrain";
+import { buildBridgeGeometry, computeBridgeSpans, findSpan } from "@world-viewer/core/area/bridge";
 
 // Standard gauge (m) — the rail-to-rail spacing. Polish network is 1435 mm.
-const GAUGE = 1.435;
+export const GAUGE = 1.435;
 // Visual rail-head width (m) — wider than the real ~70 mm so a single rail is
 // legible from a distance without a dedicated texture.
 const RAIL_W = 0.14;
 // Rail head height above terrain (ballast crown ~0.18 m + rail ~0.14 m).
 const RAIL_TOP_Y = 0.3;
-const BALLAST_W = 3.2;          // mainline ballast bed width (m)
-const SERVICE_BALLAST_W = 2.4;  // sidings/yards/spurs sit on a narrower bed
+export const BALLAST_W = 3.2;          // mainline ballast bed width (m)
+export const SERVICE_BALLAST_W = 2.4;  // sidings/yards/spurs sit on a narrower bed
 const BALLAST_LIFT = 0.12;      // bed surface above terrain (avoids z-fighting)
 const PLATFORM_H = 0.55;        // platform slab top above terrain
 const PLATFORM_W = 3.4;         // width for linear (non-area) platforms
 const DENSIFY_M = 5;            // resample step so long tracks follow terrain
 
 // --- Overhead line equipment (catenary) on electrified track ---------------
-// Polish 3 kV DC traction: a contact wire the pantograph slides along, hung
-// from a sagging messenger (catenary) wire by vertical droppers, carried on
-// side masts with a cantilever arm reaching over the track.
-const MAST_SPACING = 55;     // m between masts (real spans are 40–65 m)
-const MAST_OFFSET = 2.5;     // mast stands this far to the side of track centre
-const MAST_H = 6.6;          // mast height above terrain (m)
-const CONTACT_H = 5.4;       // contact wire height above the rail
-const MESSENGER_H = 6.3;     // messenger wire height at the masts
-const CAT_SAG = 0.55;        // messenger mid-span droop (m)
-const CONTACT_SAG = 0.08;    // contact wire stays nearly level
-const WIRE_SAMPLES = 6;      // sub-segments per messenger span (smooth sag)
-const DROPPERS = 3;          // vertical droppers per span (messenger→contact)
+const MAST_OFFSET = 2.5;
+const MAST_H = 6.6;
+const CONTACT_H = 5.4;
+const MESSENGER_H = 6.3;
+const CAT_SAG = 0.55;
+const CONTACT_SAG = 0.08;
+const WIRE_SAMPLES = 6;
+const DROPPERS = 3;
 
 interface Buf {
   positions: number[];
@@ -53,12 +51,12 @@ const buf = (): Buf => ({ positions: [], uvs: [], indices: [] });
 type HeightFn = (x: number, z: number) => number;
 
 /** A terrain-draped quad strip (ballast bed / linear platform). UVs in metres. */
-function appendRibbon(t: Buf, path: Vec2[], width: number, heightAt: HeightFn, lift: number): void {
+function appendRibbon(t: Buf, path: Vec2[], y: number[], width: number): void {
   const { pairs } = buildRibbon(path, width);
   if (pairs.length < 2) return;
   const off = t.positions.length / 3;
   for (const p of pairs) {
-    t.positions.push(p.lx, heightAt(p.lx, p.lz) + lift, p.lz, p.rx, heightAt(p.rx, p.rz) + lift, p.rz);
+    t.positions.push(p.lx, y[p.i], p.lz, p.rx, y[p.i], p.rz);
     t.uvs.push(0, p.dist, 1, p.dist);
   }
   for (let i = 0; i < pairs.length - 1; i++) {
@@ -67,12 +65,10 @@ function appendRibbon(t: Buf, path: Vec2[], width: number, heightAt: HeightFn, l
   }
 }
 
-/** The two steel rails: thin strips at ±GAUGE/2, riding RAIL_TOP_Y above terrain. */
-function appendRails(t: Buf, path: Vec2[], heightAt: HeightFn): void {
+/** The two steel rails: thin strips at ±GAUGE/2, riding RAIL_TOP_Y above the ballast y. */
+function appendRails(t: Buf, path: Vec2[], y: number[]): void {
   const { pairs } = buildRibbon(path, GAUGE);
   if (pairs.length < 2) return;
-  // pairs.l* / pairs.r* are already the two rail centrelines; the unit vector
-  // between them is the cross-track perpendicular we widen each rail along.
   const half = RAIL_W / 2;
   for (const which of ["l", "r"] as const) {
     const off = t.positions.length / 3;
@@ -85,7 +81,8 @@ function appendRails(t: Buf, path: Vec2[], heightAt: HeightFn): void {
       const cz = which === "l" ? p.lz : p.rz;
       const ax = cx + dx * half, az = cz + dz * half;
       const bx = cx - dx * half, bz = cz - dz * half;
-      t.positions.push(ax, heightAt(ax, az) + RAIL_TOP_Y, az, bx, heightAt(bx, bz) + RAIL_TOP_Y, bz);
+      const ry = y[p.i] + RAIL_TOP_Y;
+      t.positions.push(ax, ry, az, bx, ry, bz);
       t.uvs.push(0, 0, 1, 0);
     }
     for (let i = 0; i < pairs.length - 1; i++) {
@@ -118,15 +115,9 @@ function perpAt(path: Vec2[], i: number): THREE.Vector2 {
   return new THREE.Vector2(-dz / len, dx / len);
 }
 
-/** Mast anchor (track-side base) accumulated for the instanced catenary masts. */
 interface Mast { x: number; z: number; perp: THREE.Vector2; }
 
-/**
- * Build the overhead contact line along an electrified track: mast anchors
- * (one side, every ~MAST_SPACING) plus messenger + contact wires and droppers
- * appended to `wire` (a flat vertex list for one merged LineSegments).
- */
-function appendCatenary(path: Vec2[], heightAt: HeightFn, masts: Mast[], seen: Set<string>, wire: number[]): void {
+function appendCatenary(path: Vec2[], y: number[], masts: Mast[], seen: Set<string>, wire: number[]): void {
   if (path.length < 2) return;
   for (let i = 0; i < path.length; i++) {
     const [x, z] = path[i];
@@ -139,14 +130,15 @@ function appendCatenary(path: Vec2[], heightAt: HeightFn, masts: Mast[], seen: S
     const [x0, z0] = path[i];
     const [x1, z1] = path[i + 1];
     if (Math.hypot(x1 - x0, z1 - z0) < 0.1) continue;
-    const my0 = heightAt(x0, z0) + MESSENGER_H, my1 = heightAt(x1, z1) + MESSENGER_H;
-    const cy0 = heightAt(x0, z0) + CONTACT_H, cy1 = heightAt(x1, z1) + CONTACT_H;
-    // Messenger (sagging) and contact (near-level) wires, both over the centreline.
+    const my0 = y[i] + RAIL_TOP_Y + MESSENGER_H;
+    const my1 = y[i + 1] + RAIL_TOP_Y + MESSENGER_H;
+    const cy0 = y[i] + RAIL_TOP_Y + CONTACT_H;
+    const cy1 = y[i + 1] + RAIL_TOP_Y + CONTACT_H;
     const at = (t: number, base0: number, base1: number, sag: number): THREE.Vector3 => {
       const x = x0 * (1 - t) + x1 * t;
       const z = z0 * (1 - t) + z1 * t;
-      const y = base0 * (1 - t) + base1 * t - sag * 4 * t * (1 - t);
-      return new THREE.Vector3(x, y, z);
+      const yv = base0 * (1 - t) + base1 * t - sag * 4 * t * (1 - t);
+      return new THREE.Vector3(x, yv, z);
     };
     let pm: THREE.Vector3 | null = null;
     let pc: THREE.Vector3 | null = null;
@@ -158,7 +150,6 @@ function appendCatenary(path: Vec2[], heightAt: HeightFn, masts: Mast[], seen: S
       if (pc) wire.push(pc.x, pc.y, pc.z, c.x, c.y, c.z);
       pm = m; pc = c;
     }
-    // Vertical droppers tying contact wire up to the messenger.
     for (let d = 1; d <= DROPPERS; d++) {
       const t = d / (DROPPERS + 1);
       const m = at(t, my0, my1, CAT_SAG);
@@ -180,98 +171,96 @@ function finalize(t: Buf, mat: THREE.Material, group: THREE.Group, textured: boo
   group.add(mesh);
 }
 
-export function buildRails(world: WorldData, heightAt: HeightFn): THREE.Group {
+export function buildRails(world: WorldData, terrain: Terrain): THREE.Group {
   const group = new THREE.Group();
   group.name = "rails";
-  const half = world.sizeMeters / 2;
-  const clamp = (p: Vec2[]): Vec2[] =>
-    densifyPath(p, DENSIFY_M).map(([x, z]) =>
-      [Math.max(-half, Math.min(half, x)), Math.max(-half, Math.min(half, z))] as Vec2);
 
-  // Active vs weathered (disused/abandoned) get separate beds + rails.
-  const ballastActive = buf();
-  const ballastOld = buf();
-  const railsActive = buf();
-  const railsOld = buf();
+  const activeBallast = buf();
+  const weatheredBallast = buf();
+  const activeRails = buf();
+  const weatheredRails = buf();
   const platforms = buf();
+  const bridge = buf();
 
-  // Catenary accumulators (masts deduped across shared track nodes).
   const masts: Mast[] = [];
-  const mastSeen = new Set<string>();
-  const wireVerts: number[] = [];
+  const wire: number[] = [];
+  const seen = new Set<string>();
 
-  for (const r of (world.rails ?? []) as RailData[]) {
-    if (r.path.length < 2) continue;
-    const path = clamp(r.path);
-    const old = r.state !== "active";
-    const width = r.service ? SERVICE_BALLAST_W : BALLAST_W;
-    appendRibbon(old ? ballastOld : ballastActive, path, width, heightAt, BALLAST_LIFT);
-    appendRails(old ? railsOld : railsActive, path, heightAt);
-    // Overhead line only on live electrified track; masts at MAST_SPACING.
-    // Filter to in-tile points (terrain is only valid here) rather than clamp,
-    // so masts/wires don't pile up on the tile boundary like a clamped ribbon would.
-    if (r.electrified && !old) {
-      const cat = densifyPath(r.path, MAST_SPACING).filter(([x, z]) =>
-        x >= -half && x <= half && z >= -half && z <= half);
-      appendCatenary(cat, heightAt, masts, mastSeen, wireVerts);
+  const rails = world.rails ?? [];
+  const half = world.sizeMeters / 2;
+  const clamp = ([x, z]: Vec2): Vec2 => [Math.max(-half, Math.min(half, x)), Math.max(-half, Math.min(half, z))];
+
+  for (const rail of rails) {
+    const path = densifyPath(rail.path.map(clamp), DENSIFY_M);
+    const spans = computeBridgeSpans(path, world);
+    const width = rail.service ? SERVICE_BALLAST_W : BALLAST_W;
+    const weathered = rail.state !== "active";
+
+    const y: number[] = path.map((_, i) => {
+      const span = findSpan(i, spans);
+      if (span) {
+        const { y0, y1 } = terrain.bridgeDeckHeight(path, span);
+        const t = path.length === 1 ? 0 : (i - span.start) / (span.end - span.start);
+        return y0 * (1 - t) + y1 * t - BALLAST_LIFT; // deck sits on top of ballast
+      }
+      return terrain.heightAt(path[i][0], path[i][1]) + BALLAST_LIFT;
+    });
+
+    const ballast = weathered ? weatheredBallast : activeBallast;
+    appendRibbon(ballast, path, y, width);
+    appendRails(weathered ? weatheredRails : activeRails, path, y);
+
+    if (rail.electrified) {
+      appendCatenary(path, y, masts, seen, wire);
+    }
+
+    if (spans.length > 0) {
+      const deck = buildBridgeGeometry(path, y.map((v) => v + BALLAST_LIFT), spans, width, terrain);
+      bridge.positions.push(...deck.positions);
+      bridge.uvs.push(...deck.uvs);
+      bridge.indices.push(...deck.indices);
     }
   }
 
-  for (const p of (world.platforms ?? []) as PlatformData[]) {
-    if (p.path.length < 2) continue;
-    if (p.area) appendPlatformArea(platforms, p.path, heightAt);
-    else appendRibbon(platforms, clamp(p.path), PLATFORM_W, heightAt, PLATFORM_H);
+  for (const platform of world.platforms ?? []) {
+    if (platform.area) {
+      appendPlatformArea(platforms, platform.path.map(clamp), (x, z) => terrain.heightAt(x, z));
+    } else {
+      appendRibbon(platforms, platform.path.map(clamp), platform.path.map(([x, z]) => terrain.heightAt(x, z) + PLATFORM_H), PLATFORM_W);
+    }
   }
 
-  const bedTex = railBedTexture();
-  finalize(ballastActive, new THREE.MeshStandardMaterial({ map: bedTex, roughness: 1 }), group, true);
-  // Weathered bed: same ties, tinted mossy/overgrown via the material colour.
-  finalize(ballastOld, new THREE.MeshStandardMaterial({ map: bedTex, color: 0x6f7355, roughness: 1 }), group, true);
-  finalize(railsActive, new THREE.MeshStandardMaterial({ color: 0xacb2b8, metalness: 0.8, roughness: 0.35 }), group, false);
-  finalize(railsOld, new THREE.MeshStandardMaterial({ color: 0x7a5236, metalness: 0.15, roughness: 0.9 }), group, false);
-  finalize(platforms, new THREE.MeshStandardMaterial({ color: 0xc2bdb4, roughness: 0.9, side: THREE.DoubleSide }), group, false);
+  finalize(activeBallast, new THREE.MeshStandardMaterial({ map: railBedTexture(), roughness: 1.0, color: 0xffffff }), group, true);
+  finalize(weatheredBallast, new THREE.MeshStandardMaterial({ map: railBedTexture(), roughness: 1.0, color: 0x8a9a7a }), group, true);
+  finalize(activeRails, new THREE.MeshStandardMaterial({ color: 0xaaaaaa, roughness: 0.35, metalness: 0.7 }), group, false);
+  finalize(weatheredRails, new THREE.MeshStandardMaterial({ color: 0x7a6a5a, roughness: 0.7, metalness: 0.4 }), group, false);
+  finalize(platforms, new THREE.MeshStandardMaterial({ color: 0x9a9894, roughness: 0.9 }), group, false);
+  finalize(bridge, new THREE.MeshStandardMaterial({ color: 0x9a9a9a, roughness: 0.9, side: THREE.DoubleSide }), group, true);
 
-  // --- Catenary masts (instanced pole + cantilever arm) + wires -------------
   if (masts.length > 0) {
-    const mastMat = new THREE.MeshStandardMaterial({ color: 0x8a8f94, roughness: 0.55, metalness: 0.4 });
-    // Pole stands at the track-side offset; tapers slightly toward the top.
-    const poleGeo = new THREE.CylinderGeometry(0.09, 0.13, MAST_H, 6);
-    poleGeo.translate(0, MAST_H / 2, 0);
-    const poleMesh = new THREE.InstancedMesh(poleGeo, mastMat, masts.length);
-    poleMesh.castShadow = true;
-    // Cantilever arm reaches from the pole back over the track centreline,
-    // sitting just above the contact wire (registration height).
-    const armLen = MAST_OFFSET + 0.3;
-    const armGeo = new THREE.BoxGeometry(armLen, 0.09, 0.1);
-    armGeo.translate(-armLen / 2, CONTACT_H + 0.85, 0); // extends in -X toward the track
-    const armMesh = new THREE.InstancedMesh(armGeo, mastMat, masts.length);
-    armMesh.castShadow = true;
-
-    const m = new THREE.Matrix4();
-    const q = new THREE.Quaternion();
-    const pos = new THREE.Vector3();
-    const up = new THREE.Vector3(0, 1, 0);
-    const one = new THREE.Vector3(1, 1, 1);
-    masts.forEach((mast, i) => {
-      // Pole base sits MAST_OFFSET to the side; +X of the arm points outward
-      // (+perp), so its -X span reaches in over the centreline.
-      const bx = mast.x + mast.perp.x * MAST_OFFSET;
-      const bz = mast.z + mast.perp.y * MAST_OFFSET;
-      const y = heightAt(bx, bz);
-      m.makeTranslation(bx, y, bz);
-      poleMesh.setMatrixAt(i, m);
-      pos.set(bx, y, bz);
-      q.setFromAxisAngle(up, Math.atan2(mast.perp.y, mast.perp.x));
-      m.compose(pos, q, one);
-      armMesh.setMatrixAt(i, m);
-    });
-    group.add(poleMesh, armMesh);
+    const mastGeo = new THREE.BoxGeometry(0.25, MAST_H, 0.25);
+    const mastMat = new THREE.MeshStandardMaterial({ color: 0x6a6a6a, roughness: 0.8 });
+    const inst = new THREE.InstancedMesh(mastGeo, mastMat, masts.length);
+    const dummy = new THREE.Object3D();
+    for (let i = 0; i < masts.length; i++) {
+      const m = masts[i];
+      const mx = m.x + m.perp.x * MAST_OFFSET;
+      const mz = m.z + m.perp.y * MAST_OFFSET;
+      dummy.position.set(mx, terrain.heightAt(mx, mz) + MAST_H / 2, mz);
+      dummy.lookAt(m.x, dummy.position.y, m.z);
+      dummy.updateMatrix();
+      inst.setMatrixAt(i, dummy.matrix);
+    }
+    inst.castShadow = true;
+    inst.receiveShadow = true;
+    group.add(inst);
   }
 
-  if (wireVerts.length > 0) {
+  if (wire.length > 0) {
     const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.Float32BufferAttribute(wireVerts, 3));
-    group.add(new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: 0x26262a })));
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(wire, 3));
+    const mat = new THREE.LineBasicMaterial({ color: 0x555555 });
+    group.add(new THREE.LineSegments(geo, mat));
   }
 
   return group;

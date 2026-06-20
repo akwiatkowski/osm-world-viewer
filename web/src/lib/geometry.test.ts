@@ -9,6 +9,7 @@ import {
   pointInPolygon,
   PolygonSet,
   polygonArea,
+  projectToPolyline,
   scatterInPolygon,
   SegmentSet,
   signedArea,
@@ -272,5 +273,34 @@ describe("SegmentSet", () => {
       expect(set.near(x, z)).toBe(brute(x, z));
     }
     expect(new SegmentSet([]).near(0, 0)).toBe(false);
+  });
+});
+
+describe("projectToPolyline", () => {
+  it("projects an off-line point onto the nearest segment", () => {
+    const path: Vec2[] = [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+    ];
+    const p = projectToPolyline(5, 3, path);
+    expect(p).not.toBeNull();
+    expect(p!.x).toBeCloseTo(5);
+    expect(p!.z).toBeCloseTo(0);
+    expect(p!.seg).toBe(0);
+  });
+
+  it("clamps to segment endpoints", () => {
+    const path: Vec2[] = [
+      [0, 0],
+      [10, 0],
+    ];
+    const before = projectToPolyline(-5, 0, path);
+    expect(before!.x).toBeCloseTo(0);
+    expect(before!.t).toBe(0);
+
+    const after = projectToPolyline(15, 5, path);
+    expect(after!.x).toBeCloseTo(10);
+    expect(after!.t).toBe(1);
   });
 });

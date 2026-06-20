@@ -207,3 +207,92 @@ export function buildStaticColliders(
     );
   }
 }
+
+import type { ViewerContext, ViewerModule } from "@world-viewer/modules/module";
+
+const PHYSICS_DT = 1 / 60;
+
+export interface FpsPlayerModuleOptions {
+  /** Initial spawn point; computed from roads + URL params when omitted. */
+  spawn?: THREE.Vector3;
+  /** Initial yaw in radians. */
+  yaw?: number;
+  /** Initial pitch in radians. */
+  pitch?: number;
+}
+
+/**
+ * FPS-player module. Initializes Rapier, builds physics colliders from the
+ * core's Colliders data, creates the Player, and steps physics each frame.
+ *
+ * Must be initialized before any module that uses ctx.player (e.g. the control
+ * panel / minimap teleport).
+ */
+export function createFpsPlayerModule(options: FpsPlayerModuleOptions = {}): ViewerModule {
+  let player: Player | null = null;
+  let physics: RAPIER.World | null = null;
+  let accumulator = 0;
+
+  return {
+    name: "fps-player",
+    async init(ctx: ViewerContext): Promise<void> {
+      await RAPIER.init();
+      physics = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+
+      buildStaticColliders(
+        physics,
+        ctx.colliders.terrain,
+        ctx.colliders.buildings,
+        ctx.colliders.trees,
+      );
+      if (ctx.colliders.fences.indices.length > 0) {
+        physics.createCollider(RAPIER.ColliderDesc.trimesh(ctx.colliders.fences.vertices, ctx.colliders.fences.indices));
+      }
+
+      // Spawn on the road point closest to the tile center — guaranteed outdoors.
+      let spawn = options.spawn;
+      if (!spawn) {
+        spawn = new THREE.Vector3(0, ctx.heightAt(0, 0) + 2, 0);
+        let bestDist = Infinity;
+        for (const road of ctx.world.roads) {
+          for (const [x, z] of road.path) {
+            const d = x * x + z * z;
+            if (d < bestDist) {
+              bestDist = d;
+              spawn = new THREE.Vector3(x, ctx.heightAt(x, z) + 1.5, z);
+            }
+          }
+        }
+        const params = new URLSearchParams(location.search);
+        if (params.has("x") || params.has("z")) {
+          const px = parseFloat(params.get("x") ?? "0");
+          const pz = parseFloat(params.get("z") ?? "0");
+          spawn = new THREE.Vector3(px, ctx.heightAt(px, pz) + 1.5, pz);
+        }
+      }
+
+      player = new Player(physics, spawn, ctx.camera, ctx.renderer.domElement);
+      player.yaw = options.yaw ?? player.yaw;
+      player.pitch = options.pitch ?? player.pitch;
+
+      const params = new URLSearchParams(location.search);
+      if (params.has("yaw")) player.yaw = parseFloat(params.get("yaw")!);
+      if (params.has("pitch")) player.pitch = parseFloat(params.get("pitch")!);
+
+      ctx.player = player;
+    },
+    update(_ctx: ViewerContext, dt: number): void {
+      if (!player || !physics) return;
+      accumulator += dt;
+      while (accumulator >= PHYSICS_DT) {
+        player.step(PHYSICS_DT);
+        accumulator -= PHYSICS_DT;
+      }
+      player.syncCamera();
+    },
+    dispose(): void {
+      player = null;
+      physics = null;
+    },
+  };
+}

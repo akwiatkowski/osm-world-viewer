@@ -186,9 +186,33 @@ export async function loadTransit(
           busDummy.updateMatrix();
           r.mesh.setMatrixAt(n++, busDummy.matrix);
         }
-        r.mesh.count = n;
-        r.mesh.instanceMatrix.needsUpdate = true;
+      r.mesh.count = n;
+      r.mesh.instanceMatrix.needsUpdate = true;
       }
+    },
+  };
+}
+
+import type { ViewerContext, ViewerModule } from "@world-viewer/modules/module";
+
+export interface TransitModuleOptions {
+  /** Quantized cell key the transit data belongs to (e.g. "52.999_17.071"). */
+  cell: string;
+}
+
+/** Module wrapper for the temporary transit PoC overlay. */
+export function createTransitModule(options: TransitModuleOptions): ViewerModule {
+  let transit: { update(dt: number): void } | null = null;
+  return {
+    name: "transit-poc",
+    async init(ctx: ViewerContext): Promise<void> {
+      transit = await loadTransit(ctx.scene, ctx.heightAt, options.cell);
+    },
+    update(_ctx: ViewerContext, dt: number): void {
+      transit?.update(dt);
+    },
+    dispose(): void {
+      transit = null;
     },
   };
 }

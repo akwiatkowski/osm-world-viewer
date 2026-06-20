@@ -546,3 +546,120 @@ export class ControlPanel {
     document.head.appendChild(style);
   }
 }
+
+import * as THREE from "three";
+import type { ViewerContext, ViewerModule } from "@world-viewer/modules/module";
+import { SchematicMap } from "@world-viewer/modules/minimapModule";
+
+export interface ControlPanelModuleOptions {
+  worldName: string;
+  lat: number;
+  places: PlaceMeta[];
+  currentSlug: string;
+  onSelectPlace?: (slug: string) => void;
+}
+
+/**
+ * Module wrapper for the control panel. Mutates `ctx.state` directly for most
+ * toggles; GPU-resource changes (DPR, shadow-map size) are queued via
+ * `ctx.queueGpuOp`. The schematic map is rendered into the panel's own
+ * minimap container.
+ */
+export function createControlPanelModule(options: ControlPanelModuleOptions): ViewerModule {
+  let panel: ControlPanel | null = null;
+  let minimap: SchematicMap | null = null;
+  let lastSeasonName = "";
+
+  return {
+    name: "control-panel",
+    init(ctx: ViewerContext): void {
+      const canvas = ctx.renderer.domElement;
+      panel = new ControlPanel({
+        worldName: options.worldName,
+        lat: options.lat,
+        places: options.places,
+        currentSlug: options.currentSlug,
+        onSelectPlace: options.onSelectPlace ?? (() => {}),
+        windDirDeg: THREE.MathUtils.radToDeg(ctx.state.windDirection),
+        powerLines: ctx.state.powerLinesVisible,
+        borders: ctx.state.bordersVisible,
+        traffic: ctx.state.trafficEnabled,
+        quality: {
+          dpr: ctx.quality.dpr,
+          ao: ctx.quality.ao,
+          bloom: ctx.quality.bloom,
+          mist: ctx.quality.mist,
+          cloudShadows: ctx.state.cloudShadows,
+          shadow: ctx.quality.shadow,
+          fogScale: ctx.state.fogScale,
+          adaptive: ctx.state.adaptive,
+        },
+        setHours: (h) => { ctx.state.hours = h; },
+        setDayOfYear: (d) => { ctx.state.dayOfYear = d; },
+        setSpeed: (s) => { ctx.state.timeSpeed = THREE.MathUtils.clamp(s, 1, 3600); },
+        setPaused: (p) => { ctx.state.paused = p; },
+        setLook: (m) => { ctx.state.look = m; },
+        setWeather: (k) => { ctx.state.weather = k; },
+        setLabels: (b) => { ctx.state.labelsVisible = b; },
+        setPowerLines: (b) => { ctx.state.powerLinesVisible = b; },
+        setBorders: (b) => { ctx.state.bordersVisible = b; },
+        setTraffic: (b) => { ctx.state.trafficEnabled = b; },
+        setWindDirDeg: (deg) => { ctx.state.windDirection = THREE.MathUtils.degToRad(deg); },
+        setWindBase: (v) => { ctx.state.windBase = v; },
+        setFogScale: (v) => { ctx.state.fogScale = v; },
+        setDpr: (v) => {
+          ctx.quality.dpr = v;
+          ctx.queueGpuOp(() => {
+            ctx.renderer.setPixelRatio(v);
+            ctx.renderer.setSize(window.innerWidth, window.innerHeight);
+          });
+        },
+        setAO: (b) => { ctx.quality.ao = b; },
+        setBloom: (v) => { ctx.quality.bloom = v; },
+        setMist: (b) => { ctx.quality.mist = b; },
+        setCloudShadows: (b) => { ctx.state.cloudShadows = b; },
+        setShadow: (size) => {
+          ctx.quality.shadow = size;
+          ctx.queueGpuOp(() => ctx.dayNight.setShadowMapSize(size));
+        },
+        setAdaptive: (b) => { ctx.state.adaptive = b; },
+        onRenderStill: () => { void ctx.captureStill(); },
+        onOpenChange: (open) => {
+          ctx.player?.setInputEnabled(!open);
+          if (open) document.exitPointerLock();
+          else canvas.requestPointerLock?.();
+        },
+      });
+
+      // Whole-tile schematic map folded into the panel.
+      const teleHalf = ctx.world.sizeMeters / 2;
+      minimap = new SchematicMap(ctx.world, panel.minimapContainer(), (x, z) => {
+        const cx = THREE.MathUtils.clamp(x, -teleHalf, teleHalf);
+        const cz = THREE.MathUtils.clamp(z, -teleHalf, teleHalf);
+        ctx.player?.teleport(new THREE.Vector3(cx, ctx.heightAt(cx, cz) + 1.5, cz));
+      });
+    },
+    update(ctx: ViewerContext, _dt: number, now: number): void {
+      if (!panel) return;
+      panel.update({
+        hours: ctx.state.hours,
+        fps: ctx.hud.lastFps,
+        dayOfYear: ctx.state.dayOfYear,
+        timeSpeed: ctx.state.timeSpeed,
+        paused: ctx.state.paused,
+        look: ctx.state.look,
+        weather: ctx.state.weather,
+        seasonName: lastSeasonName,
+        windBase: ctx.state.windBase,
+        labels: ctx.state.labelsVisible,
+      });
+      if (panel.isOpen() && ctx.player) {
+        minimap?.update(ctx.player.position, ctx.player.yaw, now);
+      }
+    },
+    dispose(): void {
+      panel = null;
+      minimap = null;
+    },
+  };
+}

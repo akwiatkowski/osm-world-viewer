@@ -383,3 +383,26 @@ export function buildTraffic(world: WorldData, heightAt: HeightFn, dayNight: Day
     },
   };
 }
+
+import type { ViewerContext, ViewerModule } from "@world-viewer/modules/module";
+
+/** Module wrapper for procedural traffic. Reads `ctx.state.trafficEnabled`. */
+export function createProceduralTrafficModule(): ViewerModule {
+  let traffic: TrafficResult | null = null;
+  return {
+    name: "procedural-traffic",
+    init(ctx: ViewerContext): void {
+      traffic = buildTraffic(ctx.world, ctx.heightAt, ctx.dayNight);
+      ctx.scene.add(traffic.group);
+    },
+    update(ctx: ViewerContext, dt: number): void {
+      if (!traffic) return;
+      traffic.setEnabled(ctx.state.trafficEnabled);
+      const playerPos = ctx.player?.position ?? ctx.camera.position;
+      traffic.update(dt, playerPos, ctx.dayNight.nightFactor);
+    },
+    dispose(): void {
+      traffic = null;
+    },
+  };
+}

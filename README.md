@@ -61,30 +61,36 @@ web/public/data ─symlink→ ~/projects/llm/output/geo-extracts/
   places.ts       lists render3d-capable cells; loadWorld() gunzips scene.json.gz
                   in-browser (DecompressionStream when bytes are still gzipped)
 
-web/ (Vite + TS + Three.js + Rapier)
-  terrain.ts     heightfield mesh, landuse vertex tints, pond carving
-  buildings.ts   walls from footprints, OBB-fitted gable/hip/pyramid roofs,
-                 instanced windows (lit/unlit) + doors, collision soup
-  roads.ts       draped ribbons w/ miter joints, asphalt/gravel, markings
-  vegetation.ts  instanced trees (conifer/deciduous/birch + saplings) with
-                 leaf-card crowns, wind + snow + sun-backlight shaders;
-                 grass tufts; spring/summer wildflowers
-  water.ts       carved ponds + stream ribbons, scrolling normal map, winter ice
-  sky.ts         sun/moon/stars, PMREM env, fog, exposure, drifting clouds,
-                 dawn ground mist, sun disc (god-rays source)
-  season.ts      per-season appearance (snow, foliage, grass, ice) — N cycles it
-  lamps.ts       street lamps (OSM or procedural), PointLight pool
-  weather.ts     rain/snow particles, overcast factor
-  player.ts      Rapier kinematic character controller (capsule)
-  effects.ts     N8AO + SMAA + god rays + bloom + time-of-day color grade +
-                 vignette + ACES (pmndrs postprocessing)
-  minimap.ts     north-up UMP tile minimap with position + view cone
+web/src/lib/   standalone world-viewer library
+  index.ts                public API exports
+  WorldViewer.ts          core: load area, build scene, run WebGPU loop
+  data/source.ts          AreaSource / AgentSource / WeatherDriver seams
+  core/area/*             terrain, buildings, roads, rails, vegetation, water,
+                          reeds, cemeteries, landmarks, fences, power, labels, lamps
+  core/atmosphere/*       DayNight sky/IBL, weather, wind, season
+  core/colliders.ts       collider-data generation (pure geometry; no physics backend)
+  core/post.ts            WebGPU node post chain (GTAO + bloom + grade + vignette + ACES)
+  core/hud.ts             FPS counter + error display
+  modules/                optional ViewerModule factories
+    fpsPlayerModule.ts    Rapier kinematic character controller
+    proceduralTrafficModule.ts  trains/buses/bikes on route graph
+    transitModule.ts      temporary Miasteczko bus PoC overlay
+    controlPanelModule.ts Tab panel + schematic-map minimap
+    minimapModule.ts      whole-tile schematic map component
+
+web/src/app/   osm-explorer-2 host (consumer #0 of the library)
+  main.ts      place resolution, module wiring, key bindings
+  places.ts    manifest + scene loader (gunzip in-browser)
+  bare.example.ts  type-checked survival-defence shape (no modules)
 ```
 
-The minimap expects UMP-pcPL slippy tiles (ump.waw.pl) under the cell's
-`render3d/tiles/`. The geo-extractor's basemap engine is deferred, so that dir
-is currently absent — failed tile loads are marked "missing" and the minimap
-degrades to a flat land-color fill (no hard-fail).
+The in-panel minimap is a whole-tile schematic map drawn from the scene data
+(water/landuse/roads/rails/buildings); the old slippy UMP tile map is kept as
+`minimap.ts` for the future raster-tile path.
+
+Library consumers must alias `three` → `three/webgpu` in their bundler so that
+`WebGPURenderer` shares one runtime instance with scene/material imports
+(ADR-12 / ADR-13).
 
 Data is fully local — the geo-extractor reads the Poland PBF + SRTM locally and
 writes the bundle to `geo-extracts/`. No network calls at runtime.
@@ -98,9 +104,10 @@ normalized to positive shoelace sign; wall outward normals are `(dz, -dx)`.
 Tuned for a MacBook (Apple Silicon): everything merged or instanced
 (~25 draw calls for the whole world), device pixel ratio capped at 2,
 shadow map follows the player instead of covering the tile, PMREM sky
-environment re-baked only when the sun moves >1.5°, max 6 real point
-lights at night. `postprocessing` is pinned to exactly 6.37.0 — 6.39.x has
-a depth-blit regression with three r170 (GL_INVALID_OPERATION spam).
+environment captured once at load (runtime re-capture stalls WebGPU),
+max 6 real point lights at night. The post chain is built on Three.js
+WebGPU nodes (GTAO, bloom, color grade, vignette, ACES); the old
+pmndrs `postprocessing` dependency was removed during the WebGPU migration.
 
 ## Tests
 

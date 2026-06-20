@@ -8,7 +8,7 @@ import { MeshStandardNodeMaterial } from "three/webgpu";
 import { attribute, float, Fn, mix, positionWorld, sin, smoothstep, uniform, vec2, vec3 } from "three/tsl";
 import type { Node, ShaderNodeObject } from "three/tsl";
 import type { Vec2, WaterwayData, WorldData } from "@world-viewer/types";
-import { densifyPath, distSqToPolyline, makeRng, pointInPolygon, PolygonSet, polygonBounds, projectToPolyline } from "@world-viewer/geometry";
+import { distSqToPolyline, makeRng, pointInPolygon, PolygonSet, polygonBounds, projectToPolyline } from "@world-viewer/geometry";
 import { computeBridgeSpans } from "@world-viewer/core/area/bridge";
 import type { SeasonAppearance } from "@world-viewer/core/atmosphere/season";
 import { groundMaps } from "@world-viewer/textures";
@@ -238,8 +238,6 @@ export class Terrain {
 
     for (const req of requests) {
       if (req.path.length < 2) continue;
-      const step = this.resolution / 2;
-      const dense = densifyPath(req.path, step);
       const spanSegs = new Set<number>();
       for (const s of req.spans) {
         for (let k = s.start; k < s.end; k++) spanSegs.add(k);
@@ -247,7 +245,7 @@ export class Terrain {
       const half = req.width / 2 + PATH_FLATTEN_MARGIN;
       const halfInner = req.width / 2;
 
-      const { minX, minZ, maxX, maxZ } = polygonBounds(dense);
+      const { minX, minZ, maxX, maxZ } = polygonBounds(req.path);
       const c0 = Math.max(0, Math.floor(((minX - half + this.width / 2) / this.width) * (this.cols - 1)));
       const c1 = Math.min(this.cols - 1, Math.ceil(((maxX + half + this.width / 2) / this.width) * (this.cols - 1)));
       const r0 = Math.max(0, Math.floor(((minZ - half + this.depth / 2) / this.depth) * (this.rows - 1)));
@@ -257,7 +255,7 @@ export class Terrain {
         for (let c = c0; c <= c1; c++) {
           const x = this.colX(c);
           const z = this.rowZ(r);
-          const proj = projectToPolyline(x, z, dense);
+          const proj = projectToPolyline(x, z, req.path);
           if (!proj) continue;
           const dx = x - proj.x;
           const dz = z - proj.z;

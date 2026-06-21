@@ -2,6 +2,7 @@
   "name": "osm-world-viewer",
   "version": "0.1.0",
   "description": "Standalone WebGPU world viewer for real map data — renders terrain, buildings, roads, rails, vegetation, water, atmosphere, and optional modules.",
+  "license": "LGPL-3.0",
   "type": "module",
   "exports": {
     ".": {

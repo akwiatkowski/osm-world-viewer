@@ -138,3 +138,8 @@ make test
 The vitest suite pins down the winding conventions (shoelace sign, outward
 normals) that all wall/roof generation depends on — change those only with
 the tests in hand.
+
+## License
+
+`osm-world-viewer` is licensed under the GNU Lesser General Public License v3
+(LGPL-3.0). See [LICENSE](./LICENSE).

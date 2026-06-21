@@ -1,26 +1,22 @@
-# OSM Explorer 2
+# osm-world-viewer
 
-Walk through real Polish places in the browser. The Miasteczko geo-extractor
-(Julia, `~/projects/llm/urban/miasteczko-jl`) extracts a tile of OpenStreetMap +
-SRTM elevation data around any coordinates; a Three.js app renders it as an
-explorable first-person world — real buildings and roads,
-procedurally generated forests, day/night cycle, weather, and a physics-based
-walking controller.
+Standalone WebGPU world viewer for real map data. Renders terrain, buildings,
+roads, rails, vegetation, water, atmosphere, day/night cycles, weather, and
+physics-based walking — all from a semantic `WorldData` description.
 
-Successor to *osm-explorer* (Godot 4): v2 moves rendering to the web and all
-geometry generation to TypeScript, where PBR materials, procedural textures
-and GPU instancing live.
+The repository also contains **OSM Explorer**, a first-person demo that walks
+through real Polish places extracted by the Miasteczko geo-extractor.
 
-## Quick start
+## Quick start — demo
 
 ```sh
-make install                     # npm deps
+make install                     # npm deps (root + workspaces)
 make dev                         # → http://localhost:5173/?place=mialy
 ```
 
 Scenes are produced by the Miasteczko geo-extractor into
-`~/projects/llm/output/geo-extracts/`; `web/public/data` symlinks to it. Add a
-scene by running the extractor's `render3d` engine for a coordinate, e.g.:
+`~/projects/llm/output/geo-extracts/`; `examples/osm-explorer/public/data`
+symlinks to it. Add a scene by running the extractor's `render3d` engine, e.g.:
 
 ```sh
 cd ~/projects/llm/urban/miasteczko-jl
@@ -29,10 +25,61 @@ mise exec -- julia --project=. -e 'using Miasteczko.Extractor; using Miasteczko.
 # → ~/projects/llm/output/geo-extracts/52.809_16.176/render3d/scene.json.gz
 ```
 
-The app lists every cell whose bundle includes the `render3d` engine; pick one
+The demo lists every cell whose bundle includes the `render3d` engine; pick one
 with `?place=<slug>` (or the raw `?place=<cell>`).
 
-## Controls
+## Library usage
+
+```ts
+import { createWorldViewer, httpAreaSource, fpsPlayerModule } from "osm-world-viewer";
+
+const viewer = await createWorldViewer({
+  canvas: document.getElementById("canvas") as HTMLCanvasElement,
+  source: httpAreaSource("/data/places/<slug>/scene.json.gz"),
+  modules: [fpsPlayerModule()],
+});
+```
+
+Library consumers **must** alias `three` → `three/webgpu` in their bundler so
+that `WebGPURenderer` shares one runtime instance with scene/material imports
+(ADR-12 / ADR-13). See `examples/osm-explorer/vite.config.ts`.
+
+## Repository layout
+
+```
+src/                          osm-world-viewer library
+  index.ts                    public API exports
+  WorldViewer.ts              core: load area, build scene, run WebGPU loop
+  data/source.ts              AreaSource / AgentSource / WeatherDriver seams
+  core/area/*                 terrain, buildings, roads, rails, vegetation, water,
+                              reeds, cemeteries, landmarks, fences, power, labels, lamps
+  core/atmosphere/*           DayNight sky/IBL, weather, wind, season
+  core/colliders.ts           collider-data generation (pure geometry; no physics backend)
+  core/post.ts                WebGPU node post chain (GTAO + bloom + grade + vignette + ACES)
+  core/hud.ts                 FPS counter + error display
+  modules/                    optional ViewerModule factories
+    fpsPlayerModule.ts        Rapier kinematic character controller
+    proceduralTrafficModule.ts  trains/buses/bikes on route graph
+    transitModule.ts          temporary Miasteczko bus PoC overlay
+    controlPanelModule.ts     Tab panel + schematic-map minimap
+    minimapModule.ts          whole-tile schematic map component
+
+examples/osm-explorer/        first-person demo (consumer #0)
+  src/main.ts                 place resolution, module wiring, key bindings
+  src/places.ts               manifest + scene loader (gunzip in-browser)
+  src/bare.example.ts         type-checked survival-defence shape (no modules)
+  public/                     static assets + data symlink
+```
+
+## Build
+
+```sh
+make build        # library bundle + .d.ts → dist/
+make build-demo   # demo production build → examples/osm-explorer/dist/
+make test         # vitest (geometry/winding/ribbons, route graph, solar, seasons)
+```
+
+## Controls (demo)
 
 | Input | Action |
 |---|---|
@@ -42,7 +89,7 @@ with `?place=<slug>` (or the raw `?place=<cell>`).
 | C | cycle weather (clear → rain → snow) |
 | P, `[` `]` | pause time, halve/double time speed |
 | 1–4 | jump to morning / noon / dusk / night |
-| N | cycle season — sun path, foliage, snow & pond ice (summer → autumn → winter → spring) |
+| N | cycle season — sun path, foliage, snow & pond ice |
 | M | show/hide the panel map |
 
 Debug URL params: `?x=…&z=…&yaw=…&hours=…&weather=rain`.
@@ -56,41 +103,15 @@ Miasteczko geo-extractor (Julia, separate repo)
   render3d engine ──→ geo-extracts/<cell>/render3d/scene.json.gz
                       (semantic WorldData, local meters, gzipped)
 
-web/public/data ─symlink→ ~/projects/llm/output/geo-extracts/
+examples/osm-explorer/public/data ─symlink→ ~/projects/llm/output/geo-extracts/
   manifest.json   { cells: [{ cell, label, slug, center, extent_m, … }] }
-  places.ts       lists render3d-capable cells; loadWorld() gunzips scene.json.gz
+  src/places.ts   lists render3d-capable cells; loadWorld() gunzips scene.json.gz
                   in-browser (DecompressionStream when bytes are still gzipped)
-
-web/src/lib/   standalone world-viewer library
-  index.ts                public API exports
-  WorldViewer.ts          core: load area, build scene, run WebGPU loop
-  data/source.ts          AreaSource / AgentSource / WeatherDriver seams
-  core/area/*             terrain, buildings, roads, rails, vegetation, water,
-                          reeds, cemeteries, landmarks, fences, power, labels, lamps
-  core/atmosphere/*       DayNight sky/IBL, weather, wind, season
-  core/colliders.ts       collider-data generation (pure geometry; no physics backend)
-  core/post.ts            WebGPU node post chain (GTAO + bloom + grade + vignette + ACES)
-  core/hud.ts             FPS counter + error display
-  modules/                optional ViewerModule factories
-    fpsPlayerModule.ts    Rapier kinematic character controller
-    proceduralTrafficModule.ts  trains/buses/bikes on route graph
-    transitModule.ts      temporary Miasteczko bus PoC overlay
-    controlPanelModule.ts Tab panel + schematic-map minimap
-    minimapModule.ts      whole-tile schematic map component
-
-web/src/app/   osm-explorer-2 host (consumer #0 of the library)
-  main.ts      place resolution, module wiring, key bindings
-  places.ts    manifest + scene loader (gunzip in-browser)
-  bare.example.ts  type-checked survival-defence shape (no modules)
 ```
 
 The in-panel minimap is a whole-tile schematic map drawn from the scene data
 (water/landuse/roads/rails/buildings); the old slippy UMP tile map is kept as
-`minimap.ts` for the future raster-tile path.
-
-Library consumers must alias `three` → `three/webgpu` in their bundler so that
-`WebGPURenderer` shares one runtime instance with scene/material imports
-(ADR-12 / ADR-13).
+`src/minimap.ts` for the future raster-tile path.
 
 Data is fully local — the geo-extractor reads the Poland PBF + SRTM locally and
 writes the bundle to `geo-extracts/`. No network calls at runtime.
@@ -106,13 +127,12 @@ Tuned for a MacBook (Apple Silicon): everything merged or instanced
 shadow map follows the player instead of covering the tile, PMREM sky
 environment captured once at load (runtime re-capture stalls WebGPU),
 max 6 real point lights at night. The post chain is built on Three.js
-WebGPU nodes (GTAO, bloom, color grade, vignette, ACES); the old
-pmndrs `postprocessing` dependency was removed during the WebGPU migration.
+WebGPU nodes (GTAO, bloom, color grade, vignette, ACES).
 
 ## Tests
 
 ```sh
-make test   # vitest: geometry/winding/ribbons, route graph, solar, seasons
+make test
 ```
 
 The vitest suite pins down the winding conventions (shoelace sign, outward

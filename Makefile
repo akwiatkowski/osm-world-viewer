@@ -1,32 +1,37 @@
-.PHONY: help install dev build test clean
+.PHONY: help install dev build build-demo test clean
 
-# Scenes are produced by the Miasteczko geo-extractor (Julia, separate repo)
-# into ~/projects/llm/output/geo-extracts; web/public/data symlinks to it.
-# See README "How it works". This project no longer extracts data itself.
+# osm-world-viewer — library + demo
+# The library lives in src/. The OSM Explorer demo lives in examples/osm-explorer/.
+# Scenes come from the Miasteczko geo-extractor (Julia, separate repo) into
+# ~/projects/llm/output/geo-extracts; examples/osm-explorer/public/data symlinks to it.
 
 help:
-	@echo "OSM Explorer 2 — targets"
+	@echo "osm-world-viewer — targets"
 	@echo ""
-	@echo "  make install   — npm dependencies"
-	@echo "  make dev       — start the Vite dev server"
-	@echo "  make build     — typecheck + production build"
-	@echo "  make test      — vitest (geometry/winding/ribbons)"
-	@echo "  make clean     — remove build output"
+	@echo "  make install      — npm dependencies (root + workspaces)"
+	@echo "  make dev          — start the OSM Explorer demo dev server"
+	@echo "  make build        — typecheck + build the library"
+	@echo "  make build-demo   — typecheck + build the demo"
+	@echo "  make test         — vitest (library tests)"
+	@echo "  make clean        — remove build output"
 	@echo ""
-	@echo "  Scenes come from the Miasteczko geo-extractor (Julia); this app only"
-	@echo "  reads ~/projects/llm/output/geo-extracts via the web/public/data symlink."
+	@echo "  Scenes come from the Miasteczko geo-extractor (Julia); the demo reads"
+	@echo "  ~/projects/llm/output/geo-extracts via examples/osm-explorer/public/data symlink."
 
 install:
-	cd web && mise exec -- npm install
+	mise exec -- npm install
 
 dev:
-	cd web && mise exec -- npm run dev
+	mise exec -- npm run dev
 
 build:
-	cd web && mise exec -- npm run build
+	mise exec -- npm run build
+
+build-demo:
+	mise exec -- npm run build:demo
 
 test:
-	cd web && mise exec -- npm test
+	mise exec -- npm test
 
 clean:
-	rm -rf web/dist
+	rm -rf dist examples/osm-explorer/dist

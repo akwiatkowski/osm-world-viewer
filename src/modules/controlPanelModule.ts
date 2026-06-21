@@ -14,7 +14,7 @@
  */
 
 import type { LookMode } from "@world-viewer/core/post";
-import { buildTree, comparePlaces, type SortKey, type VoivodeshipGroup } from "@world-viewer-app/places";
+import { buildTree, comparePlaces, type SortKey, type VoivodeshipGroup } from "@world-viewer/places";
 import { dateFromDayOfYear, dayOfYearFromDate, sunEvents } from "@world-viewer/solar";
 import type { PlaceMeta } from "@world-viewer/types";
 import type { WeatherKind } from "@world-viewer/core/atmosphere/weather";

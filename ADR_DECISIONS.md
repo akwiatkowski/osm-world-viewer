@@ -192,23 +192,24 @@
   texture matrix. IBL captured once (PMREM stalls the frame). postprocessing + n8ao
   deps removed. tsc + vite build + 42 vitest green throughout.
 
-## ADR-13: Extract a standalone world-viewer library (2026-06-20)
+## ADR-13: Extract a standalone world-viewer library (2026-06-20, repo renamed 2026-06-21)
 - **Context**: Two future hosts need the renderer — Miasteczko.jl preview (agent
   rendering + FPS walk-around + panel) and a survival tower-defence game (area +
   atmosphere only, custom camera/controls).
-- **Decision**: Refactor in place inside osm-explorer-2, splitting source into
-  `web/src/lib/` (the reusable library) and `web/src/app/` (osm-explorer-2 as
-  consumer #0). Public API: `createWorldViewer({ canvas, source, modules })`;
-  optional modules plug in via `ViewerContext`. Collider data lives in core,
-  Rapier stays in the FPS-player module only (optional peer). Library build
-  configured with `vite.lib.config.ts` + `vite-plugin-dts`, ESM output,
-  `three`/`@dimforge/rapier3d-compat` as peer deps.
+- **Decision**: Turn the osm-explorer-2 repository into the library package
+  `osm-world-viewer`. Source lives in `src/`; the original OSM Explorer app was
+  moved to `examples/osm-explorer/` and remains consumer #0. Public API:
+  `createWorldViewer({ canvas, source, modules })`; optional modules plug in via
+  `ViewerContext`. Collider data lives in core, Rapier stays in the FPS-player
+  module only (optional peer). Library build configured with root `vite.config.ts`
+  + `vite-plugin-dts`, ESM output, `three`/`@dimforge/rapier3d-compat` as peer
+  deps.
 - **Alternatives**: keep monolith (blocks reuse); split to own repo immediately
   (harder to iterate API against a real consumer); duplicate renderers per host
   (unmaintainable).
-- **Consequences**: osm-explorer-2 becomes the API validation harness. The app
-  must still alias `three` -> `three/webgpu` so `WebGPURenderer` shares one
-  runtime instance with scene/material `three` imports; library consumers must
+- **Consequences**: `examples/osm-explorer/` becomes the API validation harness.
+  The demo must still alias `three` -> `three/webgpu` so `WebGPURenderer` shares
+  one runtime instance with scene/material `three` imports; library consumers must
   do the same. Minimap is currently embedded in the control-panel module rather
   than fully standalone — revisit when a host needs it alone. WeatherDriver seam
   is defined but not yet integrated; currently `ctx.state.weather` is mutated

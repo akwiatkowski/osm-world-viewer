@@ -1,0 +1,36 @@
+{
+  "name": "osm-world-viewer",
+  "version": "0.1.0",
+  "description": "Standalone WebGPU world viewer for real map data — renders terrain, buildings, roads, rails, vegetation, water, atmosphere, and optional modules.",
+  "type": "module",
+  "exports": {
+    ".": {
+      "import": "./dist/osm-world-viewer.js",
+      "types": "./dist/osm-world-viewer.d.ts"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "dev": "cd examples/osm-explorer && mise exec -- vite",
+    "build": "tsc --noEmit && vite build",
+    "build:demo": "cd examples/osm-explorer && mise exec -- vite build",
+    "preview": "cd examples/osm-explorer && mise exec -- vite preview",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "three": "^0.170.0",
+    "@dimforge/rapier3d-compat": "^0.14.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.170.0",
+    "three": "^0.170.0",
+    "@dimforge/rapier3d-compat": "^0.14.0",
+    "typescript": "^5.6.0",
+    "vite": "^6.0.0",
+    "vite-plugin-dts": "^5.0.2",
+    "vitest": "^2.1.0"
+  }
+}

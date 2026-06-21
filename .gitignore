@@ -1,15 +1,15 @@
 # Scenes live under ~/projects/llm/output/geo-extracts (produced by the
 # Miasteczko geo-extractor), surfaced to the dev server via this symlink —
 # never commit it.
-web/public/data
+examples/osm-explorer/public/data
 
 # TEMPORARY transit PoC: symlink to the microsim transit.json (throwaway).
-web/public/transit.json
+examples/osm-explorer/public/transit.json
 
 # Build output / deps
 node_modules/
-web/node_modules/
-web/dist/
+dist/
+examples/osm-explorer/dist/
 
 # Retired Python extractor — files removed from git, but local artifacts may
 # linger (private coords in config.json, osmium clip cache, venv). Keep ignored.

@@ -1,24 +1,12 @@
 /**
- * Places catalog (client side).
+ * Generic place-catalog helpers.
  *
- * The Miasteczko geo-extractor writes per-region bundles under
- * ~/projects/llm/output/geo-extracts (surfaced to the dev server through the
- * web/public/data symlink): a top-level manifest.json listing every prepared
- * `cell`, and `<cell>/render3d/scene.json.gz` holding that cell's 3D scene
- * (the same WorldData schema this viewer has always consumed, just gzipped).
- *
- * This module loads the manifest, maps each render3d-capable cell to a
- * selectable place, resolves which one to show, and groups them into the
- * voivodeship → gmina → place tree the control panel browses.
- *
- * Only *prepared* (extracted) cells exist here — there is no full 44k catalog
- * in the browser; un-extracted localities simply don't appear.
+ * Host-specific fetching (manifest.json, gzipped scene.json) lives in the
+ * consumer; this module only holds pure grouping / sorting / resolution logic
+ * that the library's control-panel module needs.
  */
 
-import type { Manifest, ManifestCell, PlaceMeta, WorldData } from "@world-viewer/types";
-
-/** Base path the dev server serves generated data from (gitignored symlink). */
-export const DATA_BASE = "./data";
+import type { ManifestCell, PlaceMeta } from "@world-viewer/types";
 
 /** Polish diacritics → ASCII, so "Miały" → "mialy" matches the old slugs. */
 const PL_FOLD: Record<string, string> = {
@@ -46,7 +34,7 @@ export function slugify(label: string): string {
  * loads — these only affect the browse-tree grouping and sort, which degrade to
  * a flat "—" bucket.
  */
-function cellToPlace(c: ManifestCell): PlaceMeta {
+export function cellToPlace(c: ManifestCell): PlaceMeta {
   return {
     slug: c.slug ?? slugify(c.label),
     cell: c.cell,
@@ -85,25 +73,6 @@ export interface VoivodeshipGroup {
 
 const UNKNOWN = "—";
 
-/**
- * Fetch manifest.json and map every render3d-capable cell to a place. Cells
- * whose `engines_present` lacks "render3d" have no scene this viewer can load,
- * so they're filtered out. Returns an empty list when the manifest is missing
- * (nothing extracted yet).
- */
-export async function loadManifest(): Promise<PlaceMeta[]> {
-  try {
-    const r = await fetch(`${DATA_BASE}/manifest.json`);
-    if (!r.ok) return [];
-    const m = (await r.json()) as Manifest;
-    return (m.cells ?? [])
-      .filter((c) => c.engines_present?.includes("render3d"))
-      .map(cellToPlace);
-  } catch {
-    return [];
-  }
-}
-
 /** Find a prepared place by its slug or raw cell key. */
 export function findPlace(places: PlaceMeta[], id: string | null): PlaceMeta | null {
   if (!id) return null;
@@ -117,42 +86,6 @@ export function findPlace(places: PlaceMeta[], id: string | null): PlaceMeta | n
 export function resolvePlace(places: PlaceMeta[], requested: string | null): PlaceMeta | null {
   if (places.length === 0) return null;
   return findPlace(places, requested) ?? places[0];
-}
-
-/** URLs for a cell's gzipped scene + minimap tiles within the geo-extract bundle. */
-export function worldUrl(cell: string): string {
-  return `${DATA_BASE}/${cell}/render3d/scene.json.gz`;
-}
-export function tileBase(cell: string): string {
-  return `${DATA_BASE}/${cell}/render3d/tiles`;
-}
-
-/**
- * Fetch and parse a cell's 3D scene. The bundle stores it gzipped
- * (scene.json.gz). How it reaches us depends on the static host:
- *
- *  - Vite's dev server (and any host that recognises the .gz extension) sends
- *    `Content-Encoding: gzip`, so the browser transparently decompresses it and
- *    we receive plain JSON bytes.
- *  - A naive static host (e.g. `python -m http.server`) sends the raw .gz with
- *    no Content-Encoding, so the bytes are still gzip and we must inflate them.
- *
- * Rather than guess from headers (browsers strip Content-Encoding from the
- * view JS sees once they've decoded the body), we sniff the gzip magic number
- * (0x1f 0x8b) on the received bytes and inflate only when it's still present.
- * Either way the result is the same WorldData the scene builder consumes.
- */
-export async function loadWorld(cell: string): Promise<WorldData> {
-  const r = await fetch(worldUrl(cell));
-  if (!r.ok) {
-    throw new Error(`scene for "${cell}" missing (${r.status}) — run the Miasteczko extractor for this cell first`);
-  }
-  const buf = new Uint8Array(await r.arrayBuffer());
-  const stillGzipped = buf[0] === 0x1f && buf[1] === 0x8b;
-  const text = stillGzipped
-    ? await new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"))).text()
-    : new TextDecoder().decode(buf);
-  return JSON.parse(text) as WorldData;
 }
 
 /** Compare places by the chosen key; name is the tiebreak (and sole key for villages). */

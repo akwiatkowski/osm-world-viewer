@@ -14,8 +14,9 @@
     "noEmit": true,
     "baseUrl": ".",
     "paths": {
-      "@world-viewer/*": ["src/lib/*"],
-      "@world-viewer-app/*": ["src/app/*"]
+      "@world-viewer/*": ["../../src/*"],
+      "@world-viewer": ["../../src/index.ts"],
+      "@world-viewer-app/*": ["src/*"]
     }
   },
   "include": ["src"]

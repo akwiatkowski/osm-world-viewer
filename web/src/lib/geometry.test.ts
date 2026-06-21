@@ -4,6 +4,7 @@ import {
   distSqToPolyline,
   distSqToSegment,
   ensureWinding,
+  isSliverPolygon,
   makeRng,
   orientedBoundingBox,
   pointInPolygon,
@@ -320,5 +321,37 @@ describe("smoothRing", () => {
     expect(s[0][1]).toBeCloseTo(0);
     expect(s[s.length - 1][0]).toBeCloseTo(0);
     expect(s[s.length - 1][1]).toBeCloseTo(2.5);
+  });
+});
+
+describe("isSliverPolygon", () => {
+  it("flags a long thin rod", () => {
+    const rod: Vec2[] = [
+      [0, 0],
+      [100, 0],
+      [100, 1],
+      [0, 1],
+    ];
+    expect(isSliverPolygon(rod)).toBe(true);
+  });
+
+  it("keeps a square", () => {
+    const square: Vec2[] = [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+    ];
+    expect(isSliverPolygon(square)).toBe(false);
+  });
+
+  it("keeps a long wide river because fill ratio is high", () => {
+    const river: Vec2[] = [
+      [0, 0],
+      [100, 0],
+      [100, 8],
+      [0, 8],
+    ];
+    expect(isSliverPolygon(river)).toBe(false);
   });
 });

@@ -112,6 +112,39 @@ export function distSqToPolyline(px: number, pz: number, path: Vec2[]): number {
 }
 
 /**
+ * Detect "sliver" polygons: extremely elongated shapes with very little area
+ * relative to their bounding box. These are almost always geometry artifacts
+ * (long thin rods caused by extraction glitches) rather than real features.
+ *
+ * A polygon is a sliver when its bounding-box aspect ratio exceeds
+ * `maxAspect` *and* its fill ratio (polyArea / bboxArea) is below `minFill`.
+ * Long but wide features like rivers pass because their fill ratio is high.
+ */
+export function isSliverPolygon(poly: Vec2[], maxAspect = 20, minFill = 0.08, minNarrowDim = 2.5): boolean {
+  if (poly.length < 3) return true;
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (const [x, z] of poly) {
+    minX = Math.min(minX, x);
+    maxX = Math.max(maxX, x);
+    minZ = Math.min(minZ, z);
+    maxZ = Math.max(maxZ, z);
+  }
+  const w = maxX - minX;
+  const h = maxZ - minZ;
+  if (w === 0 || h === 0) return true;
+  const aspect = Math.max(w, h) / Math.min(w, h);
+  if (aspect <= maxAspect) return false;
+  const minDim = Math.min(w, h);
+  const bboxArea = w * h;
+  const polyArea = Math.abs(polygonArea(poly));
+  const fill = polyArea / bboxArea;
+  // Very elongated *and* extremely narrow -> almost certainly a rendering rod.
+  if (minDim < minNarrowDim) return true;
+  // Very elongated *and* sparse fill -> diagonal sliver / degenerate polygon.
+  return fill < minFill;
+}
+
+/**
  * Smooth a closed ring (e.g. a water polygon) using Chaikin's corner-cutting
  * algorithm. Runs `iterations` passes; each pass replaces every vertex with
  * two points at 1/4 and 3/4 along the edge. Keeps the ring closed.

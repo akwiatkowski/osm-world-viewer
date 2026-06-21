@@ -27,6 +27,7 @@ import { buildRoads } from "@world-viewer/core/area/roads";
 import { Terrain } from "@world-viewer/core/area/terrain";
 import { buildVegetation } from "@world-viewer/core/area/vegetation";
 import { buildWater } from "@world-viewer/core/area/water";
+import { sanitiseWorld } from "@world-viewer/core/area/sanitize";
 import { DayNight } from "@world-viewer/core/atmosphere/sky";
 import { SEASONS, seasonForDay, type Seasonal } from "@world-viewer/core/atmosphere/season";
 import { Weather } from "@world-viewer/core/atmosphere/weather";
@@ -66,7 +67,8 @@ const DEFAULT_QUALITY: QualityState = {
 export async function createWorldViewer(options: WorldViewerOptions): Promise<WorldViewer> {
   const { canvas, source, modules: rawModules = [], initial = {}, quality: qualityOverride = {} } = options;
 
-  const world = await source.load();
+  const rawWorld = await source.load();
+  const world = sanitiseWorld(rawWorld);
 
   const renderer = new WebGPURenderer({ antialias: true, powerPreference: "high-performance", canvas });
   await renderer.init();

@@ -13,6 +13,7 @@ import {
   scatterInPolygon,
   SegmentSet,
   signedArea,
+  smoothRing,
   densifyPath,
 } from "@world-viewer/geometry";
 import type { Vec2 } from "@world-viewer/types";
@@ -302,5 +303,22 @@ describe("projectToPolyline", () => {
     const after = projectToPolyline(15, 5, path);
     expect(after!.x).toBeCloseTo(10);
     expect(after!.t).toBe(1);
+  });
+});
+
+describe("smoothRing", () => {
+  it("doubles vertices and keeps closure", () => {
+    const square: Vec2[] = [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+    ];
+    const s = smoothRing(square, 1);
+    expect(s.length).toBe(8);
+    expect(s[0][0]).toBeCloseTo(2.5);
+    expect(s[0][1]).toBeCloseTo(0);
+    expect(s[s.length - 1][0]).toBeCloseTo(0);
+    expect(s[s.length - 1][1]).toBeCloseTo(2.5);
   });
 });

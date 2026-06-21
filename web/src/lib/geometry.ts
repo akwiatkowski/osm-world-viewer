@@ -112,6 +112,28 @@ export function distSqToPolyline(px: number, pz: number, path: Vec2[]): number {
 }
 
 /**
+ * Smooth a closed ring (e.g. a water polygon) using Chaikin's corner-cutting
+ * algorithm. Runs `iterations` passes; each pass replaces every vertex with
+ * two points at 1/4 and 3/4 along the edge. Keeps the ring closed.
+ */
+export function smoothRing(poly: Vec2[], iterations = 1): Vec2[] {
+  if (poly.length < 3) return poly;
+  let out = poly;
+  for (let it = 0; it < iterations; it++) {
+    const next: Vec2[] = [];
+    const n = out.length;
+    for (let i = 0; i < n; i++) {
+      const [x0, z0] = out[i];
+      const [x1, z1] = out[(i + 1) % n];
+      next.push([x0 * 0.75 + x1 * 0.25, z0 * 0.75 + z1 * 0.25]);
+      next.push([x0 * 0.25 + x1 * 0.75, z0 * 0.25 + z1 * 0.75]);
+    }
+    out = next;
+  }
+  return out;
+}
+
+/**
  * Project a point onto a polyline. Returns the closest point on the line,
  * the parametric t along the closest segment, and the segment index.
  * Used by terrain flattening to snap grid vertices to a road/rail corridor.

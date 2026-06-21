@@ -8,7 +8,7 @@ import { MeshStandardNodeMaterial } from "three/webgpu";
 import { attribute, float, Fn, mix, positionWorld, sin, smoothstep, uniform, vec2, vec3 } from "three/tsl";
 import type { Node, ShaderNodeObject } from "three/tsl";
 import type { Vec2, WaterwayData, WorldData } from "@world-viewer/types";
-import { distSqToPolyline, makeRng, pointInPolygon, PolygonSet, polygonBounds, projectToPolyline } from "@world-viewer/geometry";
+import { distSqToPolyline, makeRng, pointInPolygon, PolygonSet, polygonBounds, projectToPolyline, smoothPath, smoothRing } from "@world-viewer/geometry";
 import { computeBridgeSpans } from "@world-viewer/core/area/bridge";
 import type { SeasonAppearance } from "@world-viewer/core/atmosphere/season";
 import { groundMaps } from "@world-viewer/textures";
@@ -83,8 +83,8 @@ export class Terrain {
     this.depth = (t.rows - 1) * t.resolution;
     this.heights = Float32Array.from(t.heights);
 
-    this.waterLevels = world.water.map((poly) => this.carveWaterBed(poly));
-    for (const ww of world.waterways) this.carveStreamBed(ww);
+    this.waterLevels = world.water.map((poly) => this.carveWaterBed(smoothRing(poly, 1)));
+    for (const ww of world.waterways) this.carveStreamBed({ ...ww, path: smoothPath(ww.path, 2) });
 
     this.flattenPaths();
 

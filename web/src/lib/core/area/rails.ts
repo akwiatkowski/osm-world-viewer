@@ -26,10 +26,10 @@ const RAIL_W = 0.14;
 const RAIL_TOP_Y = 0.3;
 export const BALLAST_W = 3.2;          // mainline ballast bed width (m)
 export const SERVICE_BALLAST_W = 2.4;  // sidings/yards/spurs sit on a narrower bed
-const BALLAST_LIFT = 0.12;      // bed surface above terrain (avoids z-fighting)
-const PLATFORM_H = 0.55;        // platform slab top above terrain
+const BALLAST_LIFT = 0.22;      // bed surface above terrain (reads as a built embankment)
+const PLATFORM_H = 0.75;        // platform slab top above terrain
 const PLATFORM_W = 3.4;         // width for linear (non-area) platforms
-const DENSIFY_M = 5;            // resample step so long tracks follow terrain
+const DENSIFY_M = 2.5;          // finer resample so long tracks curve smoothly
 
 // --- Overhead line equipment (catenary) on electrified track ---------------
 const MAST_SPACING = 55;     // m between masts (real spans are 40–65 m)

@@ -12,7 +12,7 @@ import * as THREE from "three";
 import { MeshStandardNodeMaterial } from "three/webgpu";
 import { attribute, float, Fn, mix, positionViewDirection, positionWorld, smoothstep, transformedNormalView, uniform, vec2, vec3 } from "three/tsl";
 import type { Vec2, WorldData } from "@world-viewer/types";
-import { buildRibbon, densifyPath } from "@world-viewer/geometry";
+import { buildRibbon, densifyPath, smoothPath, smoothRing } from "@world-viewer/geometry";
 import type { SeasonAppearance } from "@world-viewer/core/atmosphere/season";
 import { csNoise } from "@world-viewer/tsl-helpers";
 import { waterNormalTexture } from "@world-viewer/textures";
@@ -147,9 +147,11 @@ export function buildWater(
   // Ponds: flat caps at the carved level. Sloped/riverside bodies (level ===
   // null) drape: each vertex rides a fixed offset above the carved bed so the
   // surface follows the bank downhill instead of flooding to one level.
+  // Rings are smoothed so shoreline corners are rounded, matching the carved bed.
   world.water.forEach((poly, i) => {
     const level = terrain.waterLevels[i];
-    addSurface(poly, level == null ? (x, z) => terrain.heightAt(x, z) + DRAPED_SURFACE_ABOVE_BED : () => level);
+    const smoothPoly = smoothRing(poly, 1);
+    addSurface(smoothPoly, level == null ? (x, z) => terrain.heightAt(x, z) + DRAPED_SURFACE_ABOVE_BED : () => level);
   });
 
   // Streams: ribbons floating inside the channel that Terrain carved along the
@@ -157,7 +159,7 @@ export function buildWater(
   // above it leaves visible banks; flat across the ribbon (left = right).
   const STREAM_SURFACE_ABOVE_BED = 0.25;
   for (const ww of world.waterways) {
-    const path = densifyPath(ww.path, 5);
+    const path = densifyPath(smoothPath(ww.path, 2), 5);
     const { pairs } = buildRibbon(path, ww.width);
     if (pairs.length < 2) continue;
     const positions: number[] = [];

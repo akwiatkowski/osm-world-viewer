@@ -67,11 +67,30 @@ const DEFAULT_QUALITY: QualityState = {
 export async function createWorldViewer(options: WorldViewerOptions): Promise<WorldViewer> {
   const { canvas, source, modules: rawModules = [], initial = {}, quality: qualityOverride = {} } = options;
 
-  const rawWorld = await source.load();
-  const world = sanitiseWorld(rawWorld);
+  // --- Init timing instrumentation ------------------------------------------
+  const timings: { phase: string; ms: number }[] = [];
+  const timed = <T>(label: string, fn: () => T): T => {
+    const start = performance.now();
+    const result = fn();
+    const ms = performance.now() - start;
+    timings.push({ phase: label, ms });
+    console.log(`[world-viewer] ${label}: ${ms.toFixed(1)} ms`);
+    return result;
+  };
+  const timedAsync = async <T>(label: string, fn: () => Promise<T>): Promise<T> => {
+    const start = performance.now();
+    const result = await fn();
+    const ms = performance.now() - start;
+    timings.push({ phase: label, ms });
+    console.log(`[world-viewer] ${label}: ${ms.toFixed(1)} ms`);
+    return result;
+  };
 
-  const renderer = new WebGPURenderer({ antialias: true, powerPreference: "high-performance", canvas });
-  await renderer.init();
+  const rawWorld = await timedAsync("load world", () => source.load());
+  const world = timed("sanitise world", () => sanitiseWorld(rawWorld));
+
+  const renderer = timed("create renderer", () => new WebGPURenderer({ antialias: true, powerPreference: "high-performance", canvas }));
+  await timedAsync("renderer.init", () => renderer.init());
   renderer.setPixelRatio(qualityOverride.dpr ?? DEFAULT_QUALITY.dpr);
   renderer.setSize(window.innerWidth, window.innerHeight);
   renderer.shadowMap.enabled = true;
@@ -89,64 +108,67 @@ export async function createWorldViewer(options: WorldViewerOptions): Promise<Wo
   const camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 5000);
 
   // --- Area construction ----------------------------------------------------
-  const terrain = new Terrain(world);
+  const terrain = timed("terrain", () => new Terrain(world));
   const heightAt = (x: number, z: number): number => terrain.heightAt(x, z);
   scene.add(terrain.mesh);
 
-  if (world.backdrop) scene.add(buildBackdrop(world.backdrop, world.sizeMeters / 2));
+  if (world.backdrop) {
+    const bd = world.backdrop;
+    scene.add(timed("backdrop", () => buildBackdrop(bd, world.sizeMeters / 2)));
+  }
 
-  const buildings = buildBuildings(world, heightAt);
+  const buildings = timed("buildings", () => buildBuildings(world, heightAt));
   scene.add(buildings.group);
 
-  const roads = buildRoads(world, terrain);
+  const roads = timed("roads", () => buildRoads(world, terrain));
   scene.add(roads);
 
-  const rails = buildRails(world, terrain);
+  const rails = timed("rails", () => buildRails(world, terrain));
   scene.add(rails);
 
-  const vegetation = buildVegetation(world, heightAt);
+  const vegetation = timed("vegetation", () => buildVegetation(world, heightAt));
   scene.add(vegetation.group);
 
-  const water = buildWater(world, terrain);
+  const water = timed("water", () => buildWater(world, terrain));
   scene.add(water.group);
 
-  const reeds = buildReeds(world, heightAt);
+  const reeds = timed("reeds", () => buildReeds(world, heightAt));
   scene.add(reeds.group);
 
-  const cemeteries = buildCemeteries(world, heightAt);
+  const cemeteries = timed("cemeteries", () => buildCemeteries(world, heightAt));
   scene.add(cemeteries);
 
-  const landmarks = buildLandmarks(world, heightAt);
+  const landmarks = timed("landmarks", () => buildLandmarks(world, heightAt));
   scene.add(landmarks);
 
-  const fences = buildFences(world, heightAt);
+  const fences = timed("fences", () => buildFences(world, heightAt));
   scene.add(fences.group);
 
-  const power = buildPowerLines(world, heightAt);
+  const power = timed("power lines", () => buildPowerLines(world, heightAt));
   scene.add(power.group);
 
-  const labels = buildLabels(world, heightAt);
+  const labels = timed("labels", () => buildLabels(world, heightAt));
   scene.add(labels.group);
 
   // --- Atmosphere -----------------------------------------------------------
-  const dayNight = new DayNight(scene, renderer, world.lat, () => {
+  const dayNight = timed("sky/atmosphere", () => new DayNight(scene, renderer, world.lat, () => {
     envDirty = true;
-  });
+  }));
 
-  const lamps = buildLamps(world, heightAt, dayNight);
+  const lamps = timed("lamps", () => buildLamps(world, heightAt, dayNight));
   scene.add(lamps.group);
   dayNight.addNightEmissive(buildings.litGlass, 3.5);
   dayNight.addNightGlow(buildings.windowGlow.mat, 0.9, buildings.windowGlow.mesh);
 
-  const weather = new Weather(scene);
-  const wind = new Wind();
+  const weather = timed("weather", () => new Weather(scene));
+  const wind = timed("wind", () => new Wind());
   wind.setDirection(initial.windDirection ?? 2.4);
 
   // --- Collider data (pure geometry, no physics backend) --------------------
-  const colliders = buildColliderData({ world, terrain, buildings, vegetation, fences });
+  const colliders = timed("colliders", () => buildColliderData({ world, terrain, buildings, vegetation, fences }));
 
   // --- Post + HUD -----------------------------------------------------------
-  const { post, setLook, setAO, setBloom, setSize: setPostSize } = createPost(renderer, scene, camera);
+  const { post, setLook, setAO, setBloom, setSize: setPostSize } = timed("post/HUD", () => createPost(renderer, scene, camera));
   const hud = new Hud();
 
   // --- State ----------------------------------------------------------------
@@ -219,9 +241,18 @@ export async function createWorldViewer(options: WorldViewerOptions): Promise<Wo
 
   // --- Modules --------------------------------------------------------------
   const modules = [...rawModules];
-  for (const m of modules) {
-    await m.init?.(ctx);
-  }
+  await timedAsync("modules init", async () => {
+    for (const m of modules) {
+      await m.init?.(ctx);
+    }
+  });
+
+  // --- Init summary ---------------------------------------------------------
+  const total = timings.reduce((sum, t) => sum + t.ms, 0);
+  const summary = timings.slice().sort((a, b) => b.ms - a.ms);
+  console.group(`[world-viewer] init complete — ${total.toFixed(1)} ms total`);
+  console.table(summary.map((t) => ({ phase: t.phase, ms: Math.round(t.ms), percent: `${((t.ms / total) * 100).toFixed(1)}%` })));
+  console.groupEnd();
 
   // --- Resize ---------------------------------------------------------------
   const resize = (): void => {
